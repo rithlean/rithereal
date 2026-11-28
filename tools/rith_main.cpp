@@ -45,7 +45,7 @@ constexpr const char* kUsage =
     "                                                      test point insertion (greedy, COP + fault sim)\n"
     "  rith [--lib cells.lib ...] atpg <netlist> [--backtracks N] [--random N] [--seed S] [--no-compact] [--plain]\n"
     "        [--sat-conflicts N] [--no-sat] [--tie PORT=0|1 ...] [-o patterns.txt]\n"
-    "        [--stil patterns.stil [--se SE] [--se-active auto|1|0]] [--show-aborted N] [--trace FAULT]\n"
+    "        [--stil patterns.stil [--se SE] [--se-active auto|1|0] [--show-chain-left]] [--show-aborted N] [--trace FAULT]\n"
     "                                                      stuck-at test generation (random + PODEM + SAT)\n"
     "\n"
     "Formats are chosen by extension: .bench, .v. Use --lib (repeatable) for netlists\n"
@@ -510,8 +510,27 @@ int atpg(const std::vector<std::string>& args) {
     sc.cell_names = loaded.inst_of;
     rith::StilSummary sum;
     write_file(stil, [&](std::ostream& o) { sum = rith::write_stil_patterns(o, nl, tr, r.patterns, sc); });
-    std::printf("stil          %s: %zu patterns, %zu chain(s), longest %zu, %zu tester cycles\n", stil.c_str(),
-                sum.patterns, sum.chains, sum.longest, sum.tester_cycles);
+    std::printf("stil          %s: chain test + %zu patterns, %zu chain(s), longest %zu, %zu tester cycles\n",
+                stil.c_str(), sum.patterns, sum.chains, sum.longest, sum.tester_cycles);
+    // Faults on the scan paths: the capture patterns cannot see them (scan
+    // enable is off), the chain test can.
+    std::vector<rith::Fault> left;
+    std::vector<std::size_t> idx;
+    for (std::size_t i = 0; i < r.faults; ++i)
+      if (r.status[i] != rith::AtpgOutcome::Detected) {
+        left.push_back(r.fault_list.faults[i]);
+        idx.push_back(i);
+      }
+    const auto credit = rith::chain_test_detects(nl, tr, sc, left);
+    std::size_t n = 0, w = 0;
+    for (std::size_t j = 0; j < left.size(); ++j)
+      if (credit[j]) ++n, w += r.fault_list.weight[idx[j]];
+    std::printf("chain test    detects %zu of the %zu faults capture patterns do not (scan paths)\n", n, left.size());
+    std::printf("coverage      %.2f%% fault coverage with the chain test (uncollapsed)\n",
+                100.0 * static_cast<double>(r.detected_uncollapsed + w) / static_cast<double>(r.uncollapsed));
+    if (flag(args, "--show-chain-left"))
+      for (std::size_t j = 0; j < left.size(); ++j)
+        if (!credit[j]) std::printf("  not by chain test: %s\n", rith::describe(nl, left[j]).c_str());
   }
   return r.errors.empty() ? 0 : 1;
 }

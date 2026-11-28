@@ -37,6 +37,12 @@ GateId clock_input(const Netlist& nl, GateId ff, bool& inverted) {
   return c != kNoGate && nl.gate(c).type == GateType::Input ? c : kNoGate;
 }
 
+// The flush data, as scan-in characters: load 0 shifts 0011 repeated, load 1
+// the inverse, so every cell and every scan-out sees both values even on a
+// chain of one cell.
+constexpr std::size_t kFlushLoads = 2;
+char flush_bit(std::size_t load, std::size_t t) { return ((t % 4) < 2) == (load == 0) ? '0' : '1'; }
+
 }  // namespace
 
 StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const TraceResult& tr,
@@ -207,6 +213,34 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
   out << "  \"precondition all Signals\": C { \"_pi\" = " << std::string(pi_names.size(), '0') << "; \"_po\" = " << poX
       << "; }\n";
   out << "  Macro \"test_setup\";\n";
+  if (cfg.chain_test && !tr.chains.empty()) {
+    // Flush: two loads with no capture; each unload expects the stream back,
+    // shifted by the chain length and inverted where the chain inverts.
+    for (std::size_t j = 0; j < kFlushLoads; ++j) {
+      out << "  \"chain test " << j + 1 << "\": Call \"load_unload\" {";
+      for (std::size_t i = 0; i < tr.chains.size(); ++i)
+        out << " " << q(tr.chains[i].so_port) << " = " << (unload[i].empty() ? std::string(longest, 'X') : unload[i])
+            << ";";
+      std::string s(longest, '0');
+      for (std::size_t t = 0; t < longest; ++t) s[t] = flush_bit(j, t);
+      for (const auto& c : tr.chains) out << " " << q(c.si_port) << " = " << s << ";";
+      out << " }\n";
+      sum.tester_cycles += longest + 1;
+      for (std::size_t i = 0; i < tr.chains.size(); ++i) {
+        const auto& c = tr.chains[i];
+        const std::size_t n = c.cells.size();
+        // After the load, cell k holds the stream bit shifted in at step L-1-k
+        // (inverted by the path to it); it reaches scan-out at unload step n-1-k.
+        std::string u(longest, 'X');
+        for (std::size_t t = 0; t < n; ++t) {
+          const std::size_t k = n - 1 - t;
+          const bool in = flush_bit(j, longest - 1 - k) == '1';
+          u[t] = (in != c.so_inverted) ? 'H' : 'L';  // scan-in to scan-out parity
+        }
+        unload[i] = u;
+      }
+    }
+  }
   std::vector<Word> pi(pis), st(nflops);
   for (std::size_t k = 0; k < patterns.size(); ++k) {
     const auto& p = patterns[k];
@@ -242,12 +276,158 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
       unload[i] = s;
     }
   }
-  if (!patterns.empty() && !tr.chains.empty()) {
+  if ((!patterns.empty() || cfg.chain_test) && !tr.chains.empty()) {
     out << "  \"end\": ";
     load_unload(nullptr);
   }
   out << "}\n";
   return sum;
+}
+
+namespace {
+
+// Three-valued words: bit k of `one` set means lane k is 1, of `zero` means 0,
+// neither means X.
+struct V3 {
+  Word one = 0, zero = 0;
+};
+
+V3 v3_not(V3 a) { return {a.zero, a.one}; }
+V3 v3_and(V3 a, V3 b) { return {a.one & b.one, a.zero | b.zero}; }
+V3 v3_or(V3 a, V3 b) { return {a.one | b.one, a.zero & b.zero}; }
+V3 v3_xor(V3 a, V3 b) { return {(a.one & b.zero) | (a.zero & b.one), (a.one & b.one) | (a.zero & b.zero)}; }
+V3 v3_const(bool v) { return v ? V3{kAllOnes, 0} : V3{0, kAllOnes}; }
+V3 v3_force(V3 a, Word sa0, Word sa1) {  // lanes with a stuck-at value
+  return {(a.one & ~sa0) | sa1, (a.zero & ~sa1) | sa0};
+}
+
+}  // namespace
+
+std::vector<char> chain_test_detects(const Netlist& nl, const TraceResult& tr, const StilConfig& cfg,
+                                     const std::vector<Fault>& faults) {
+  std::vector<char> det(faults.size(), 0);
+  if (tr.chains.empty()) return det;
+  const std::size_t pis = nl.inputs().size(), nflops = nl.flops().size(), N = nl.size();
+  std::size_t longest = 0;
+  for (const auto& c : tr.chains) longest = std::max(longest, c.cells.size());
+  std::vector<std::size_t> input_pos(N, SIZE_MAX);
+  for (std::size_t i = 0; i < pis; ++i) input_pos[nl.inputs()[i]] = i;
+  const GateId se = nl.find(cfg.se_port);
+  if (se == kNoGate || input_pos[se] == SIZE_MAX) throw std::runtime_error("scan enable is not an input");
+  // Input values in the flush cycles: 0 (the precondition), held inputs, scan
+  // enable on, scan-ins from the stream, clocks 0 for the evaluation.
+  std::vector<int> base(pis, 0);
+  for (const auto& [name, v] : cfg.hold) {
+    const GateId g = nl.find(name);
+    if (g != kNoGate && input_pos[g] != SIZE_MAX) base[input_pos[g]] = v;
+  }
+  base[input_pos[se]] = cfg.se_active_high ? 1 : 0;
+  std::vector<std::size_t> si_pos, so_driver;
+  for (const auto& c : tr.chains) {
+    const GateId g = nl.find(c.si_port);
+    si_pos.push_back(input_pos[g]);
+    GateId d = kNoGate;
+    for (const auto& [name, drv] : nl.outputs())
+      if (name == c.so_port) d = drv;
+    so_driver.push_back(d);
+  }
+
+  for (std::size_t lo = 0; lo < faults.size(); lo += 63) {
+    // Lane 63 is the good machine; lanes 0..62 carry one fault each.
+    const std::size_t nf = std::min<std::size_t>(63, faults.size() - lo);
+    const Word good_lane = Word{1} << 63;
+    std::vector<Word> s0(N, 0), s1(N, 0);  // stem faults
+    struct PinFault { GateId g; std::uint32_t pin; Word sa0, sa1; };
+    std::vector<PinFault> pinf;
+    for (std::size_t k = 0; k < nf; ++k) {
+      const Fault& f = faults[lo + k];
+      const Word m = Word{1} << k;
+      if (f.pin < 0) (f.stuck_at_one ? s1 : s0)[f.gate] |= m;
+      else pinf.push_back({f.gate, static_cast<std::uint32_t>(f.pin), f.stuck_at_one ? 0 : m, f.stuck_at_one ? m : 0});
+    }
+    std::vector<std::vector<std::size_t>> pins_of(N);
+    for (std::size_t i = 0; i < pinf.size(); ++i) pins_of[pinf[i].g].push_back(i);
+    auto pin_value = [&](GateId g, std::size_t i, V3 v) {
+      for (std::size_t j : pins_of[g])
+        if (pinf[j].pin == i) v = v3_force(v, pinf[j].sa0, pinf[j].sa1);
+      return v;
+    };
+    std::vector<V3> val(N), state(nflops);  // state starts X in every lane
+    // step < 0: the scan-ins carry the next pattern's data, taken as X.
+    auto evaluate = [&](long step) {
+      for (std::size_t i = 0; i < pis; ++i) val[nl.inputs()[i]] = v3_const(base[i]);
+      for (std::size_t c = 0; c < si_pos.size(); ++c)
+        val[nl.inputs()[si_pos[c]]] =
+            step < 0 ? V3{}
+                     : v3_const(flush_bit(static_cast<std::size_t>(step) / longest,
+                                          static_cast<std::size_t>(step) % longest) == '1');
+      for (std::size_t i = 0; i < nflops; ++i) val[nl.flops()[i]] = state[i];
+      for (GateId g : nl.topo_order()) {
+        const GateType t = nl.gate(g).type;
+        const auto fi = nl.fanins(g);
+        auto in = [&](std::size_t i) { return pin_value(g, i, val[fi[i]]); };
+        V3 r;
+        switch (t) {
+          case GateType::Input:
+          case GateType::Dff: r = val[g]; break;
+          case GateType::Const0: r = v3_const(false); break;
+          case GateType::Const1: r = v3_const(true); break;
+          case GateType::Buf: r = in(0); break;
+          case GateType::Not: r = v3_not(in(0)); break;
+          case GateType::And:
+          case GateType::Nand:
+            r = v3_const(true);
+            for (std::size_t i = 0; i < fi.size(); ++i) r = v3_and(r, in(i));
+            if (t == GateType::Nand) r = v3_not(r);
+            break;
+          case GateType::Or:
+          case GateType::Nor:
+            r = v3_const(false);
+            for (std::size_t i = 0; i < fi.size(); ++i) r = v3_or(r, in(i));
+            if (t == GateType::Nor) r = v3_not(r);
+            break;
+          case GateType::Xor:
+          case GateType::Xnor:
+            r = v3_const(false);
+            for (std::size_t i = 0; i < fi.size(); ++i) r = v3_xor(r, in(i));
+            if (t == GateType::Xnor) r = v3_not(r);
+            break;
+          case GateType::Mux2: {
+            const V3 s = in(0), a = in(1), b = in(2);
+            r = v3_or(v3_or(v3_and(v3_not(s), a), v3_and(s, b)), v3_and(a, b));
+            break;
+          }
+          default: r = {}; break;
+        }
+        val[g] = v3_force(r, s0[g], s1[g]);
+      }
+    };
+    auto clock = [&] {
+      for (std::size_t i = 0; i < nflops; ++i) state[i] = pin_value(nl.flops()[i], 0, val[nl.fanins(nl.flops()[i])[0]]);
+    };
+    Word found = 0;
+    // test_setup and the V before each shift do not clock. Load j shifts
+    // stream j in while the scan-outs show what load j-1 left (compared for
+    // the first n bits of each chain); after the last flush load the next
+    // pattern's load shows it, with its own scan-in data taken as X.
+    for (std::size_t j = 0; j <= kFlushLoads; ++j) {
+      for (std::size_t t = 0; t < longest; ++t) {
+        evaluate(j < kFlushLoads ? static_cast<long>(j * longest + t) : -1);
+        if (j > 0)
+          for (std::size_t c = 0; c < tr.chains.size(); ++c) {
+            if (t >= tr.chains[c].cells.size() || so_driver[c] == kNoGate) continue;
+            const V3 o = val[so_driver[c]];
+            const bool g1 = o.one & good_lane, g0 = o.zero & good_lane;
+            if (!g1 && !g0) continue;  // cannot happen for a working chain
+            found |= g1 ? o.zero : o.one;  // lanes known to differ from the good machine
+          }
+        clock();
+      }
+    }
+    for (std::size_t k = 0; k < nf; ++k)
+      if (found >> k & 1) det[lo + k] = 1;
+  }
+  return det;
 }
 
 }  // namespace rith

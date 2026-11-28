@@ -131,9 +131,11 @@ build/rith --lib cells.lib atpg scanned.v --tie rst_n=1 --stil patterns.stil   #
 
 With `--stil`, the scan chains are traced from the netlist (any tool's scan insertion),
 ATPG holds scan enable off and every `--tie` input at its value, and the patterns are
-written as STIL (IEEE 1450): `load_unload` shifts each pattern in while the previous
-response shifts out, `capture` forces the inputs, measures the outputs and pulses the
-clocks. A STIL interpreter in the tests runs the file cycle by cycle on the netlist,
+written as STIL (IEEE 1450): a chain test (flush) first, then for each pattern
+`load_unload` shifts it in while the previous response shifts out, and `capture` forces
+the inputs, measures the outputs and pulses the clocks. Faults on the scan paths, which
+capture cannot see, are credited to the chain test by a three-valued sequential fault
+simulation of its cycles. A STIL interpreter in the tests runs the file cycle by cycle on the netlist,
 through the real scan multiplexers, and every compare must pass. See
 [docs/modules/stil.md](docs/modules/stil.md).
 
@@ -191,7 +193,7 @@ The "+ SOCRATES" column is what reached SAT, i.e. aborted by PODEM and not detec
 | Simulation | 64-pattern bit-parallel, full-scan view | |
 | Faults | Single stuck-at on stems and fanout branches; equivalence collapsing; faults in unobservable logic counted separately | Transition faults, dominance collapsing |
 | Fault simulation | Parallel-pattern single-fault propagation, event-driven, fault dropping, multi-threaded; checked against brute force | |
-| ATPG | Stuck-at, full scan: random phase, PODEM with SCOAP backtrace and X-path check, SOCRATES static learning and unique sensitization, SAT for aborted faults, redundancy proofs, reverse-order compaction, plain-text and STIL patterns (full scan, held inputs), decision trace | FAN multiple backtrace, chain-test patterns, falling-edge capture, transition faults, sequential ATPG |
+| ATPG | Stuck-at, full scan: random phase, PODEM with SCOAP backtrace and X-path check, SOCRATES static learning and unique sensitization, SAT for aborted faults, redundancy proofs, reverse-order compaction, plain-text and STIL patterns (full scan, held inputs, chain test with scan-path fault credit), decision trace | FAN multiple backtrace, falling-edge capture, transition faults, sequential ATPG |
 | Testability | SCOAP CC0/CC1/CO and COP probability/observability, full-scan view | |
 | Test points | Observe, control-0, control-1; greedy COP selection re-aimed by fault simulation; insertion with library cells, mission-mode check | ML-guided selection (Phase 3b), timing-aware placement of points |
 | Scan insertion | Mux-D scan on library cells; function-based scan cell matching; clock-domain and edge grouping; balanced chains; restitching existing scan cells; DEF SCANCHAINS, STIL, Tessent outputs; mission-mode and shift checks | Lockup latches for mixed-clock chains, test-mode control of gated clocks and async set/reset, LSSD and clocked scan, compression |

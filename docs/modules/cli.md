@@ -123,7 +123,7 @@ flowchart TD
   ES -->|no| F
   F["run_atpg; print faults, detected, redundant, aborted,<br/>what SAT solved, coverage, efficiency, patterns, time"]
   F --> G["--show-aborted N lists aborted faults;<br/>-o writes the patterns"]
-  G --> GS["--stil: write_stil_patterns with instance names"]
+  G --> GS["--stil: write_stil_patterns with instance names;<br/>chain_test_detects on the faults left: count, coverage with it,<br/>--show-chain-left lists the rest"]
   GS --> Z(["exit 0, or 1 if run_atpg reported an internal error"])
 ```
 

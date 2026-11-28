@@ -52,7 +52,7 @@ as redundant in capture; shifting the chains tests them.
 | `Timing` | one 100 ns cycle: inputs at 0 ns, outputs strobed at 40 ns, clock pulse 45 to 55 ns |
 | `Procedures` | `load_unload`: scan enable on, `Shift` with a clock pulse per bit; `capture`: force `_pi` with clocks at 0, measure `_po`, then pulse the clocks |
 | `MacroDefs` | `test_setup`: clocks 0, scan enable off, held inputs |
-| `Pattern` | per pattern: `load_unload` (previous pattern's expected scan-out, this pattern's scan-in), then `capture` (inputs, expected outputs); a last `load_unload` unloads the final pattern |
+| `Pattern` | the chain test (two flush loads), then per pattern: `load_unload` (previous pattern's expected scan-out, this pattern's scan-in), then `capture` (inputs, expected outputs); a last `load_unload` unloads the final pattern |
 
 ### Bit order and inversion
 
@@ -67,6 +67,29 @@ chain):
 | scan-in character *t* | the cell's wanted value, inverted if the path from scan-in to the cell inverts, for *k* = *L* - 1 - *t*; `0` padding when *k* ≥ *n* (it falls out at scan-out) |
 | scan-out character *t* | the cell's captured value, inverted if the path from the cell to scan-out inverts, for *k* = *n* - 1 - *t*; `X` padding when *t* ≥ *n* |
 
+## The chain test
+
+Before any ATPG pattern, the file shifts `0011 0011 ...` through every chain, then the
+inverse `1100 1100 ...`, with no capture in between. Each unload expects the stream
+back, shifted by the chain length and inverted where the chain inverts. The second
+load matters on short chains: with one load, a chain of one or two cells would only
+ever hold 0s and could not show a stuck-at-0. This does two jobs:
+
+- **A broken chain shows up first**, with its name, before thousands of ATPG
+  patterns fail for the same reason.
+- **Scan-path faults get detected.** With scan enable held off in capture, faults on
+  the scan multiplexers' scan inputs, the scan-in ports, the links between cells and
+  the scan enable net look redundant to ATPG. Shifting is exactly what exercises them.
+
+`chain_test_detects()` decides which of the faults ATPG did not detect the chain test
+does. It simulates exactly the cycles the file applies (test_setup, the two flush
+loads and their unloads) with each fault injected, 63 faults and the good machine at
+once, in three-valued logic with every flop unknown at power-up and the next
+pattern's scan-in data unknown too. A fault counts only if some scan-out compare
+differs from the expected value whatever those unknowns are. `rith atpg --stil`
+reports the number and the coverage including them; `--show-chain-left` lists the
+faults neither the patterns nor the chain test detect.
+
 ## Checking it
 
 A STIL file can be internally consistent and still wrong: a cell order reversed, an
@@ -75,8 +98,16 @@ contain a small STIL interpreter that reads the file (signal groups, procedures 
 `C`, `V`, `Shift`, `Call` parameters) and runs it cycle by cycle on the netlist itself.
 Shifting goes through the real scan multiplexers with scan enable on, not through the
 traced chain model. Every `L`/`H` compare must pass, after each load the flops must
-hold exactly the pattern's values, and flipping one expected value must give exactly
-one mismatch.
+hold exactly the pattern's values (the flush values after the chain test), and
+flipping one expected value must give exactly one mismatch.
+
+The same interpreter checks the fault credit, sequentially. Each fault the chain test
+claims is injected into the netlist and the whole file is run again from three
+different power-up states: at least one compare must fail every time. One in three of
+the faults the capture patterns detect is checked the same way. In the two test
+netlists the chain test detects 10 of 16 and 8 of 11 of the faults capture leaves.
+Writing this check found a real gap: with a single flush load, `test_si1` stuck-at-0
+on a two-cell chain was never seen, which is why there are two loads.
 
 The netlists: two hand-made chains in Yosys cells (an inversion inside one chain, an
 inverting scan-out, chains of different lengths, a tie-off, a held test-mode pin) and
@@ -97,5 +128,6 @@ own models and report any expected value they disagree with.
   inverters is fine as long as the flop sees a rising edge). All clocks pulse together
   in capture; that is right for rith's zero-delay model but a tester or STA must still
   check paths between clock domains.
-- One capture cycle per pattern (stuck-at); no chain-test (flush) pattern yet.
+- One capture cycle per pattern (stuck-at). Only the chain test's shifts are counted
+  for scan-path faults; the shifts of the ATPG patterns would detect more.
 - Asynchronous sets and resets are not modelled: hold them inactive with `--tie`.

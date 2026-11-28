@@ -15,6 +15,7 @@
 
 #include "rith/atpg.hpp"
 #include "rith/chains.hpp"
+#include "rith/eval.hpp"
 #include "rith/fault.hpp"
 #include "rith/design.hpp"
 #include "rith/io.hpp"
@@ -1432,7 +1433,29 @@ struct StilParser {
   }
 };
 
-StilRun run_stil(const rith::Netlist& nl, const std::string& text, std::uint64_t seed) {
+// Simulation with one stuck-at fault injected (none if f is null).
+std::vector<rith::Word> simulate_faulty(const rith::Netlist& nl, const std::vector<rith::Word>& pi,
+                                        const std::vector<rith::Word>& st, const rith::Fault* f) {
+  if (!f) return rith::simulate(nl, pi, st);
+  std::vector<rith::Word> v(nl.size(), 0);
+  const rith::Word stuck = f->stuck_at_one ? rith::kAllOnes : 0;
+  for (std::size_t i = 0; i < nl.inputs().size(); ++i) v[nl.inputs()[i]] = pi[i];
+  for (std::size_t i = 0; i < nl.flops().size(); ++i) v[nl.flops()[i]] = st[i];
+  for (rith::GateId g : nl.topo_order()) {
+    const auto t = nl.gate(g).type;
+    if (t != rith::GateType::Input && t != rith::GateType::Dff) {
+      const auto fi = nl.fanins(g);
+      v[g] = rith::eval_gate(t, fi.size(), [&](std::size_t i) {
+        return f->gate == g && f->pin == static_cast<std::int32_t>(i) ? stuck : v[fi[i]];
+      });
+    }
+    if (f->gate == g && f->pin < 0) v[g] = stuck;
+  }
+  return v;
+}
+
+StilRun run_stil(const rith::Netlist& nl, const std::string& text, std::uint64_t seed,
+                 const rith::Fault* fault = nullptr) {
   StilParser p;
   p.t = stil_tokens(text);
   p.parse();
@@ -1459,7 +1482,7 @@ StilRun run_stil(const rith::Netlist& nl, const std::string& text, std::uint64_t
       if (c != '0' && c != '1' && c != 'P') throw std::runtime_error("input " + nl.gate(g).name + " not set");
       pi.push_back(c == '1');
     }
-    const auto val = rith::simulate(nl, pi, st);
+    const auto val = simulate_faulty(nl, pi, st, fault);
     for (const auto& [name, d] : nl.outputs()) {
       const char c = wfc.count(name) ? wfc[name] : 'X';
       if (c != 'L' && c != 'H') continue;
@@ -1469,7 +1492,10 @@ StilRun run_stil(const rith::Netlist& nl, const std::string& text, std::uint64_t
     }
     std::vector<rith::Word> next = st;
     for (std::size_t i = 0; i < nl.flops().size(); ++i)
-      if (wfc[clock_of(nl.flops()[i])] == 'P') next[i] = val[nl.fanins(nl.flops()[i])[0]] & 1;
+      if (wfc[clock_of(nl.flops()[i])] == 'P') {
+        const bool d_fault = fault && fault->gate == nl.flops()[i] && fault->pin == 0;
+        next[i] = d_fault ? fault->stuck_at_one : val[nl.fanins(nl.flops()[i])[0]] & 1;
+      }
     st = next;
   };
   std::function<void(const std::vector<StilStmt>&, const Params&, std::size_t)> exec =
@@ -1524,11 +1550,22 @@ void check_stil_round_trip(const rith::Netlist& nl, const rith::TraceResult& tr,
   CHECK(run.mismatches == 0);
   if (run.mismatches) std::cerr << "  " << what << ": " << run.first_mismatch << "\n";
   CHECK(run.compares > r.patterns.size());
-  CHECK(run.loaded.size() == r.patterns.size() + 1);
+  CHECK(run.loaded.size() == r.patterns.size() + 3);  // two chain-test loads, the patterns, the last unload
+  // After the second flush load, cell k of a chain holds bit L-1-k of the
+  // inverted stream (1100...), inverted again where the path to it inverts.
+  std::size_t longest = 0;
+  for (const auto& c : tr.chains) longest = std::max(longest, c.cells.size());
+  std::vector<std::size_t> flop_pos(nl.size());
+  for (std::size_t i = 0; i < nl.flops().size(); ++i) flop_pos[nl.flops()[i]] = i;
+  for (const auto& c : tr.chains)
+    for (std::size_t k = 0; k < c.cells.size(); ++k) {
+      const bool want = (((longest - 1 - k) % 4) < 2) != c.cells[k].inverted;
+      CHECK(run.loaded.size() > 1 && run.loaded[1][flop_pos[c.cells[k].flop]] == want);
+    }
   const std::size_t pis = nl.inputs().size();
-  for (std::size_t k = 0; k < r.patterns.size() && k < run.loaded.size(); ++k)
+  for (std::size_t k = 0; k < r.patterns.size() && k + 2 < run.loaded.size(); ++k)
     for (std::size_t i = 0; i < nl.flops().size(); ++i) {
-      const bool ok = run.loaded[k][i] == (r.patterns[k][pis + i] == 1);
+      const bool ok = run.loaded[k + 2][i] == (r.patterns[k][pis + i] == 1);
       CHECK(ok);
       if (!ok) {
         std::cerr << "  " << what << ": pattern " << k << " loads the wrong value into "
@@ -1536,6 +1573,31 @@ void check_stil_round_trip(const rith::Netlist& nl, const rith::TraceResult& tr,
         return;
       }
     }
+  // Chain-test credit: every fault it claims must make the real STIL fail on
+  // the netlist with that fault, whatever the power-up state.
+  std::vector<rith::Fault> left;
+  for (std::size_t i = 0; i < r.faults; ++i)
+    if (r.status[i] != rith::AtpgOutcome::Detected) left.push_back(r.fault_list.faults[i]);
+  const auto credit = rith::chain_test_detects(nl, tr, sc, left);
+  std::size_t credited = 0;
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    if (!credit[i]) continue;
+    ++credited;
+    for (std::uint64_t seed : {1, 2, 3}) {
+      const bool caught = run_stil(nl, os.str(), seed, &left[i]).mismatches > 0;
+      CHECK(caught);
+      if (!caught) {
+        std::cerr << "  " << what << ": chain test claims " << rith::describe(nl, left[i]) << " but misses it\n";
+        return;
+      }
+    }
+  }
+  CHECK(credited > 0);  // scan-path faults exist in every test netlist
+  // And every fault the capture patterns detect really fails the STIL.
+  for (std::size_t i = 0; i < r.faults; i += 3)
+    if (r.status[i] == rith::AtpgOutcome::Detected) CHECK(run_stil(nl, os.str(), 5, &r.fault_list.faults[i]).mismatches > 0);
+  std::cerr << "  " << what << ": " << left.size() << " faults not detected in capture, chain test detects "
+            << credited << "\n";
   // The check can fail: flip one expected value.
   std::string bad = os.str();
   const auto at = bad.find("\"_po\" = ", bad.find("Call \"capture\""));

@@ -13,6 +13,7 @@
 #include "rith/design.hpp"
 #include "rith/io.hpp"
 #include "rith/scan.hpp"
+#include "rith/stil.hpp"
 #include "rith/atpg.hpp"
 #include "rith/tpi.hpp"
 #include "rith/fault.hpp"
@@ -43,7 +44,8 @@ constexpr const char* kUsage =
     "        [--observe-only | --control-only] [--cop-only] [-o out] [--enable tp_en] [--clock CK]\n"
     "                                                      test point insertion (greedy, COP + fault sim)\n"
     "  rith [--lib cells.lib ...] atpg <netlist> [--backtracks N] [--random N] [--seed S] [--no-compact] [--plain]\n"
-    "        [--sat-conflicts N] [--no-sat] [-o patterns.txt] [--show-aborted N] [--trace FAULT]\n"
+    "        [--sat-conflicts N] [--no-sat] [--tie PORT=0|1 ...] [-o patterns.txt]\n"
+    "        [--stil patterns.stil [--se SE] [--se-active auto|1|0] [--show-chain-left]] [--show-aborted N] [--trace FAULT]\n"
     "                                                      stuck-at test generation (random + PODEM + SAT)\n"
     "\n"
     "Formats are chosen by extension: .bench, .v. Use --lib (repeatable) for netlists\n"
@@ -210,26 +212,33 @@ int equiv(const std::vector<std::string>& args) {
   return 1;
 }
 
-int chains(const std::vector<std::string>& args) {
-  const std::string in = args[1];
+// A netlist and, for a mapped Verilog netlist, the instance name of each flop.
+struct Loaded {
   rith::Netlist nl;
-  std::vector<std::string> inst_of;  // flop gate -> instance name, for mapped netlists
+  std::vector<std::string> inst_of;  // per gate: instance name for flops, else empty
+  std::string cell_name(rith::GateId f) const {
+    return f < inst_of.size() && !inst_of[f].empty() ? inst_of[f] : nl.gate(f).name;
+  }
+};
+
+Loaded load_with_cells(const std::string& in) {
+  Loaded l;
   if (g_lib && (ends_with(in, ".v") || ends_with(in, ".vg") || ends_with(in, ".sv"))) {
     const auto d = rith::read_verilog_design_file(in);
     auto e = rith::elaborate(d, g_lib, in);
-    nl = std::move(e.netlist);
-    inst_of.resize(nl.size());
+    l.nl = std::move(e.netlist);
+    l.inst_of.resize(l.nl.size());
     for (std::size_t i = 0; i < e.flop_of_instance.size(); ++i)
-      if (e.flop_of_instance[i] != rith::kNoGate) inst_of[e.flop_of_instance[i]] = d.instances[i].name;
+      if (e.flop_of_instance[i] != rith::kNoGate) l.inst_of[e.flop_of_instance[i]] = d.instances[i].name;
+    for (const auto& w : l.nl.warnings) std::cerr << "warning: " << in << ": " << w << "\n";
   } else {
-    nl = load(in);
+    l.nl = load(in);
   }
-  for (const auto& w : nl.warnings) std::cerr << "warning: " << in << ": " << w << "\n";
-  auto cell_name = [&](rith::GateId f) {
-    return f < inst_of.size() && !inst_of[f].empty() ? inst_of[f] : nl.gate(f).name;
-  };
+  return l;
+}
 
-  rith::TraceConfig cfg;
+// Traces the scan chains: --se (or a usual scan-enable name), --se-active, --tie.
+rith::TraceResult find_chains(const rith::Netlist& nl, const std::vector<std::string>& args, rith::TraceConfig& cfg) {
   cfg.tie = ties(args);
   std::string se = text_option(args, "--se", "");
   if (se.empty())
@@ -254,6 +263,17 @@ int chains(const std::vector<std::string>& args) {
     cfg.se_active_high = pol != "0" && pol != "low";
     r = rith::trace_scan_chains(nl, cfg);
   }
+  return r;
+}
+
+int chains(const std::vector<std::string>& args) {
+  const std::string in = args[1];
+  const Loaded l = load_with_cells(in);
+  const rith::Netlist& nl = l.nl;
+  auto cell_name = [&](rith::GateId f) { return l.cell_name(f); };
+  rith::TraceConfig cfg;
+  const auto r = find_chains(nl, args, cfg);
+  const std::string se = cfg.se_port;
 
   std::size_t on = 0, longest = 0;
   for (const auto& c : r.chains) on += c.cells.size(), longest = std::max(longest, c.cells.size());
@@ -408,8 +428,8 @@ int tpi(const std::vector<std::string>& args) {
 }
 
 int atpg(const std::vector<std::string>& args) {
-  const auto nl = load(args[1]);
-  for (const auto& w : nl.warnings) std::cerr << "warning: " << args[1] << ": " << w << "\n";
+  const Loaded loaded = load_with_cells(args[1]);
+  const rith::Netlist& nl = loaded.nl;
   if (const auto t = text_option(args, "--trace", ""); !t.empty()) {
     // Trace PODEM on one fault, named as `describe` prints it, e.g. "n12 SA0".
     const auto fl = rith::build_fault_list(nl, false);
@@ -436,6 +456,16 @@ int atpg(const std::vector<std::string>& args) {
   cfg.learning = !flag(args, "--plain");
   cfg.sat_conflicts = option(args, "--sat-conflicts", cfg.sat_conflicts);
   if (flag(args, "--no-sat")) cfg.sat_conflicts = 0;
+  cfg.hold = ties(args);
+  // STIL patterns: find the chains, and hold scan enable off in capture.
+  const std::string stil = text_option(args, "--stil", "");
+  rith::TraceConfig tc;
+  rith::TraceResult tr;
+  if (!stil.empty()) {
+    tr = find_chains(nl, args, tc);
+    if (tr.chains.empty()) throw std::runtime_error("--stil: no scan chains found from scan enable " + tc.se_port);
+    cfg.hold[tc.se_port] = !tc.se_active_high;
+  }
   const std::size_t show = option(args, "--show-aborted", 0);
   const auto t0 = std::chrono::steady_clock::now();
   const auto r = rith::run_atpg(nl, cfg);
@@ -471,7 +501,36 @@ int atpg(const std::vector<std::string>& args) {
     }
   if (const auto out = text_option(args, "-o", ""); !out.empty()) {
     write_file(out, [&](std::ostream& o) { rith::write_patterns(o, nl, r.patterns); });
-    std::cout << "wrote " << out << "\n";
+  }
+  if (!stil.empty()) {
+    rith::StilConfig sc;
+    sc.se_port = tc.se_port;
+    sc.se_active_high = tc.se_active_high;
+    sc.hold = ties(args);
+    sc.cell_names = loaded.inst_of;
+    rith::StilSummary sum;
+    write_file(stil, [&](std::ostream& o) { sum = rith::write_stil_patterns(o, nl, tr, r.patterns, sc); });
+    std::printf("stil          %s: chain test + %zu patterns, %zu chain(s), longest %zu, %zu tester cycles\n",
+                stil.c_str(), sum.patterns, sum.chains, sum.longest, sum.tester_cycles);
+    // Faults on the scan paths: the capture patterns cannot see them (scan
+    // enable is off), the chain test can.
+    std::vector<rith::Fault> left;
+    std::vector<std::size_t> idx;
+    for (std::size_t i = 0; i < r.faults; ++i)
+      if (r.status[i] != rith::AtpgOutcome::Detected) {
+        left.push_back(r.fault_list.faults[i]);
+        idx.push_back(i);
+      }
+    const auto credit = rith::chain_test_detects(nl, tr, sc, left);
+    std::size_t n = 0, w = 0;
+    for (std::size_t j = 0; j < left.size(); ++j)
+      if (credit[j]) ++n, w += r.fault_list.weight[idx[j]];
+    std::printf("chain test    detects %zu of the %zu faults capture patterns do not (scan paths)\n", n, left.size());
+    std::printf("coverage      %.2f%% fault coverage with the chain test (uncollapsed)\n",
+                100.0 * static_cast<double>(r.detected_uncollapsed + w) / static_cast<double>(r.uncollapsed));
+    if (flag(args, "--show-chain-left"))
+      for (std::size_t j = 0; j < left.size(); ++j)
+        if (!credit[j]) std::printf("  not by chain test: %s\n", rith::describe(nl, left[j]).c_str());
   }
   return r.errors.empty() ? 0 : 1;
 }

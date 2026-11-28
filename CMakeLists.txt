@@ -27,7 +27,8 @@ add_library(rith_core
   src/testability.cpp
   src/atpg.cpp
   src/sat.cpp
-  src/chains.cpp)
+  src/chains.cpp
+  src/stil.cpp)
 target_include_directories(rith_core PUBLIC include)
 find_package(Threads REQUIRED)
 target_link_libraries(rith_core PUBLIC Threads::Threads)

@@ -31,6 +31,7 @@ flowchart TB
     FAULT["Fault list and fault simulator<br/>fault.hpp, fault.cpp"]
     TEST["SCOAP and COP testability<br/>testability.hpp, testability.cpp"]
     SIM["Logic simulation and equivalence check<br/>sim.hpp, sim.cpp"]
+    STIL["STIL test patterns<br/>stil.hpp, stil.cpp"]
   end
 
   subgraph IO["Readers and writers"]
@@ -170,6 +171,8 @@ flowchart TB
   R --> P["print counts, coverage, efficiency"]
   P --> O{"-o given?"}
   O -->|yes| W["write_patterns"]
+  P --> S{"--stil given?"}
+  S -->|yes| ST["trace_scan_chains (before run_atpg, scan enable held off);<br/>write_stil_patterns"]
 ```
 
 The normal full flow, as the README suggests, chains these commands:
@@ -201,6 +204,7 @@ flowchart BT
   tpi["tpi.hpp"] --> design & liberty & netlist
   atpg["atpg.hpp"] --> fault & testability & netlist
   atpgcpp["src/atpg.cpp"] --> sat["sat.hpp"]
+  stil["stil.hpp"] --> atpg & chains["chains.hpp"] & netlist
   libfunc["src/libfunc.hpp"] --> liberty
 ```
 

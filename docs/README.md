@@ -20,7 +20,7 @@ Start with the architecture page, then open the module you want to read about.
 | [Scan insertion](modules/scan.md) | Turning flops into scan flops and chaining them, plus the DEF/STIL/Tessent files | `include/rith/scan.hpp`, `src/scan.cpp`, `src/scan_out.cpp` |
 | [Tracing existing scan chains](modules/chains.md) | Finding the chains already in a DC or Genus netlist | `include/rith/chains.hpp`, `src/chains.cpp` |
 | [Test point insertion](modules/tpi.md) | Choosing and adding test points | `include/rith/tpi.hpp`, `src/tpi.cpp` |
-| [Test generation (ATPG)](modules/atpg.md) | PODEM test generation, redundancy proofs, compaction | `include/rith/atpg.hpp`, `src/atpg.cpp` |
+| [Test generation (ATPG)](modules/atpg.md) | PODEM and SAT test generation, redundancy proofs, compaction | `include/rith/atpg.hpp`, `src/atpg.cpp`, `include/rith/sat.hpp`, `src/sat.cpp` |
 | [The `rith` command](modules/cli.md) | The command-line program that ties it together | `tools/rith_main.cpp` |
 | [Tests and CI](modules/tests.md) | How the code is checked | `tests/test_main.cpp`, `tests/data/`, `.github/workflows/ci.yml`, `CMakeLists.txt` |
 

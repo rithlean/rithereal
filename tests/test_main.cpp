@@ -2,6 +2,8 @@
 // Self-contained tests (no external framework, so the build needs no network).
 #include <algorithm>
 #include <bit>
+#include <cctype>
+#include <map>
 #include <functional>
 #include <iostream>
 #include <sstream>
@@ -19,6 +21,7 @@
 #include "rith/sat.hpp"
 #include "rith/scan.hpp"
 #include "rith/sim.hpp"
+#include "rith/stil.hpp"
 #include "rith/testability.hpp"
 #include "rith/tpi.hpp"
 
@@ -856,8 +859,13 @@ rith::Netlist small_random_netlist(std::size_t inputs, std::size_t gates, std::s
 }
 
 // Whether each uncollapsed fault is testable, by trying every source assignment.
-std::vector<bool> brute_force_testable(const rith::Netlist& nl, const rith::FaultList& fl) {
+std::vector<bool> brute_force_testable(const rith::Netlist& nl, const rith::FaultList& fl,
+                                       const rith::HeldInputs& hold = {}) {
   const std::size_t pis = nl.inputs().size(), nfl = nl.flops().size(), n = pis + nfl;
+  std::vector<std::pair<std::size_t, bool>> held;  // input position, value
+  for (const auto& [g, v] : hold)
+    for (std::size_t i = 0; i < pis; ++i)
+      if (nl.inputs()[i] == g) held.emplace_back(i, v);
   std::vector<bool> testable(fl.faults.size(), false);
   rith::FaultSimulator sim(nl, fl, 1);
   for (std::uint64_t base = 0; base < (std::uint64_t{1} << n); base += 64) {
@@ -867,7 +875,8 @@ std::vector<bool> brute_force_testable(const rith::Netlist& nl, const rith::Faul
         if ((base + k) >> i & 1) (i < pis ? pi[i] : st[i - pis]) |= rith::Word{1} << k;
     sim.simulate_block(pi, st, 0);  // valid = 0: compute good values, drop nothing
     const std::uint64_t left = (std::uint64_t{1} << n) - base;
-    const rith::Word valid = left >= 64 ? rith::kAllOnes : (rith::Word{1} << left) - 1;
+    rith::Word valid = left >= 64 ? rith::kAllOnes : (rith::Word{1} << left) - 1;
+    for (const auto& [i, v] : held) valid &= v ? pi[i] : ~pi[i];  // only assignments that keep the held values
     for (std::size_t i = 0; i < fl.faults.size(); ++i)
       if (sim.detect_mask(fl.faults[i]) & valid) testable[i] = true;
   }
@@ -1008,6 +1017,50 @@ TEST(sat_atpg_matches_brute_force) {
     check_sat_against_brute_force(nl, what.c_str());
     if (g_failures != before) return;
   }
+}
+
+// Held inputs: both engines must find a test exactly when one exists with the
+// held values, and the cube must carry them.
+TEST(atpg_respects_held_inputs) {
+  for (std::uint64_t seed = 1; seed <= 120; ++seed) {
+    const auto nl = small_random_netlist(4 + seed % 6, 20 + seed % 40, seed % 4, seed);
+    rith::HeldInputs hold{{nl.inputs()[0], (seed & 1) != 0}};
+    if (seed % 2 == 0) hold.emplace_back(nl.inputs()[1], (seed & 2) != 0);
+    const auto fl = rith::build_fault_list(nl, false);
+    const auto testable = brute_force_testable(nl, fl, hold);
+    rith::Podem podem(nl, seed % 3 != 0, hold);
+    rith::SatTestGenerator sat(nl, hold);
+    rith::PodemConfig cfg;
+    cfg.backtrack_limit = 0;
+    cfg.learning = seed % 3 != 0;
+    for (std::size_t i = 0; i < fl.faults.size(); ++i) {
+      for (int engine = 0; engine < 2; ++engine) {
+        const auto r = engine == 0 ? podem.generate(fl.faults[i], cfg) : sat.generate(fl.faults[i]);
+        const bool ok = testable[i] ? r.outcome == rith::AtpgOutcome::Detected : r.outcome == rith::AtpgOutcome::Redundant;
+        bool held_ok = true, detects = true;
+        if (r.outcome == rith::AtpgOutcome::Detected) {
+          for (std::size_t k = 0; k < hold.size(); ++k) held_ok = held_ok && r.cube[k] == (hold[k].second ? 1 : 0);
+          detects = cube_detects(nl, fl.faults[i], r.cube, 0x5555555555555555ULL);
+        }
+        CHECK(ok && held_ok && detects);
+        if (!(ok && held_ok && detects)) {
+          std::cerr << "  seed " << seed << ": " << rith::describe(nl, fl.faults[i]) << " with "
+                    << (engine ? "SAT" : "PODEM") << ": " << rith::to_string(r.outcome) << ", testable " << testable[i]
+                    << ", held " << held_ok << ", detects " << detects << "\n";
+          return;
+        }
+      }
+    }
+  }
+  // The flow puts the held values in every pattern, random ones included.
+  const auto nl = load("c17.bench");
+  rith::AtpgConfig cfg;
+  cfg.hold = {{nl.gate(nl.inputs()[0]).name, true}};
+  const auto r = rith::run_atpg(nl, cfg);
+  CHECK(r.errors.empty() && r.aborted == 0 && !r.patterns.empty());
+  for (const auto& p : r.patterns) CHECK(p[0] == 1);
+  cfg.hold = {{"no_such_input", true}};
+  CHECK_THROWS(rith::run_atpg(nl, cfg), "cannot hold");
 }
 
 TEST(learned_implications_are_true) {
@@ -1237,4 +1290,339 @@ TEST(equivalence_with_tied_and_ignored_ports) {
   CHECK(!rith::compare_by_simulation(before, after, opt).equivalent);
   opt.tie["se"] = false;  // mission mode: the same
   CHECK(rith::compare_by_simulation(before, after, opt).equivalent);
+}
+
+// ---------------------------------------------------------------------------
+// STIL patterns, checked by running them on the netlist like a tester would
+// ---------------------------------------------------------------------------
+namespace {
+
+// A small STIL interpreter for the subset rith writes: signal groups,
+// procedures and macros with C, V and Shift, Call with parameters. Each V is
+// one tester cycle: inputs take their waveform values, outputs with L or H are
+// compared before the clock edge, then flops whose clock got P capture.
+struct StilRun {
+  std::size_t compares = 0, mismatches = 0;
+  std::string first_mismatch;
+  std::vector<std::vector<bool>> loaded;  // flop values after each load_unload
+};
+
+struct StilTok {
+  char kind;  // 's' string, 'w' word, 'q' 'single quoted', or the punctuation itself
+  std::string text;
+};
+
+std::vector<StilTok> stil_tokens(const std::string& t) {
+  std::vector<StilTok> v;
+  for (std::size_t i = 0; i < t.size();) {
+    const char c = t[i];
+    if (std::isspace(static_cast<unsigned char>(c))) { ++i; continue; }
+    if (c == '"') {
+      std::string s;
+      for (++i; t[i] != '"'; ++i) s += t[i] == '\\' ? t[++i] : t[i];
+      ++i;
+      v.push_back({'s', s});
+    } else if (c == '\'') {
+      const auto e = t.find('\'', i + 1);
+      v.push_back({'q', t.substr(i + 1, e - i - 1)});
+      i = e + 1;
+    } else if (c == '{' && t.compare(i, 2, "{*") == 0) {
+      i = t.find("*}", i) + 2;  // annotation
+    } else if (std::string("{};=:+!").find(c) != std::string::npos) {
+      v.push_back({c, std::string(1, c)});
+      ++i;
+    } else {
+      std::string w;
+      while (i < t.size() && !std::isspace(static_cast<unsigned char>(t[i])) &&
+             std::string("{};=:\"'").find(t[i]) == std::string::npos)
+        w += t[i++];
+      v.push_back({'w', w});
+    }
+  }
+  return v;
+}
+
+struct StilStmt {
+  std::string op;  // C, V, Shift, Call, Macro
+  std::string name;
+  std::vector<std::pair<std::string, std::string>> assigns;
+  std::vector<StilStmt> body;  // Shift
+};
+
+struct StilParser {
+  std::vector<StilTok> t;
+  std::size_t i = 0;
+  std::map<std::string, std::vector<std::string>> groups;
+  std::map<std::string, std::vector<StilStmt>> procs;
+  std::vector<StilStmt> pattern;
+
+  void skip_block() {  // at '{'
+    int depth = 0;
+    do {
+      if (t[i].kind == '{') ++depth;
+      if (t[i].kind == '}') --depth;
+      ++i;
+    } while (depth > 0);
+  }
+  std::vector<std::pair<std::string, std::string>> assigns() {  // at '{'
+    std::vector<std::pair<std::string, std::string>> a;
+    ++i;
+    while (t[i].kind != '}') {
+      const std::string sig = t[i].text;
+      i += 2;  // name =
+      a.emplace_back(sig, t[i].text);
+      i += 2;  // value ;
+    }
+    ++i;
+    return a;
+  }
+  std::vector<StilStmt> stmts() {  // at '{'
+    std::vector<StilStmt> v;
+    ++i;
+    while (t[i].kind != '}') {
+      if (t[i].kind == 's' && t[i + 1].kind == ':') { i += 2; continue; }  // label
+      const std::string w = t[i].text;
+      if (w == "W") { i += 3; continue; }
+      if (w == "C" || w == "V" || w == "F") { ++i; v.push_back({w, "", assigns(), {}}); continue; }
+      if (w == "Shift") { ++i; v.push_back({w, "", {}, stmts()}); continue; }
+      if (w == "Macro") { v.push_back({w, t[i + 1].text, {}, {}}); i += 3; continue; }
+      if (w == "Call") {
+        StilStmt c{w, t[i + 1].text, {}, {}};
+        i += 2;
+        if (t[i].kind == '{') c.assigns = assigns(); else ++i;
+        v.push_back(c);
+        continue;
+      }
+      throw std::runtime_error("STIL test parser: unexpected '" + w + "'");
+    }
+    ++i;
+    return v;
+  }
+  void parse() {
+    while (i < t.size()) {
+      const std::string w = t[i].text;
+      if (w == "SignalGroups") {
+        i += 2;
+        while (t[i].kind != '}') {
+          const std::string g = t[i].text;
+          std::vector<std::string> names;
+          for (const auto& x : stil_tokens(t[i + 2].text)) if (x.kind == 's') names.push_back(x.text);
+          groups[g] = names;
+          i += 3;
+          if (t[i].kind == '{') skip_block(); else ++i;
+        }
+        ++i;
+      } else if (w == "Procedures" || w == "MacroDefs") {
+        i += 2;
+        while (t[i].kind != '}') {
+          const std::string name = t[i].text;
+          ++i;
+          procs[name] = stmts();
+        }
+        ++i;
+      } else if (w == "Pattern") {
+        i += 2;
+        pattern = stmts();
+      } else if (t[i].kind == '{') {
+        skip_block();
+      } else {
+        ++i;
+      }
+    }
+  }
+};
+
+StilRun run_stil(const rith::Netlist& nl, const std::string& text, std::uint64_t seed) {
+  StilParser p;
+  p.t = stil_tokens(text);
+  p.parse();
+  std::map<std::string, char> wfc;
+  std::mt19937_64 rng(seed);
+  std::vector<rith::Word> st(nl.flops().size());
+  for (auto& w : st) w = rng() & 1;  // power-up state: unknown
+  StilRun run;
+  auto clock_of = [&](rith::GateId ff) {
+    rith::GateId c = nl.gate(ff).clock;
+    while (nl.gate(c).type != rith::GateType::Input) c = nl.fanins(c)[0];
+    return nl.gate(c).name;
+  };
+  auto members = [&](const std::string& n) { return p.groups.count(n) ? p.groups[n] : std::vector<std::string>{n}; };
+  using Params = std::vector<std::pair<std::string, std::string>>;
+  auto param = [](const Params& ps, const std::string& n) -> const std::string* {
+    for (const auto& [k, v] : ps) if (k == n) return &v;
+    return nullptr;
+  };
+  auto cycle = [&] {
+    std::vector<rith::Word> pi;
+    for (rith::GateId g : nl.inputs()) {
+      const char c = wfc.count(nl.gate(g).name) ? wfc[nl.gate(g).name] : '?';
+      if (c != '0' && c != '1' && c != 'P') throw std::runtime_error("input " + nl.gate(g).name + " not set");
+      pi.push_back(c == '1');
+    }
+    const auto val = rith::simulate(nl, pi, st);
+    for (const auto& [name, d] : nl.outputs()) {
+      const char c = wfc.count(name) ? wfc[name] : 'X';
+      if (c != 'L' && c != 'H') continue;
+      ++run.compares;
+      if ((c == 'H') != bool(val[d] & 1) && run.mismatches++ == 0)
+        run.first_mismatch = name + " expected " + c + " at compare " + std::to_string(run.compares);
+    }
+    std::vector<rith::Word> next = st;
+    for (std::size_t i = 0; i < nl.flops().size(); ++i)
+      if (wfc[clock_of(nl.flops()[i])] == 'P') next[i] = val[nl.fanins(nl.flops()[i])[0]] & 1;
+    st = next;
+  };
+  std::function<void(const std::vector<StilStmt>&, const Params&, std::size_t)> exec =
+      [&](const std::vector<StilStmt>& body, const Params& ps, std::size_t shift) {
+        for (const auto& s : body) {
+          if (s.op == "C" || s.op == "V" || s.op == "F") {
+            for (const auto& [target, value] : s.assigns) {
+              const auto m = members(target);
+              for (std::size_t j = 0; j < m.size(); ++j) {
+                char c = value[j];
+                if (c == '#') {
+                  if (const auto* g = param(ps, target)) c = (*g)[j];
+                  else if (const auto* x = param(ps, m[j])) c = (*x)[shift];
+                  else throw std::runtime_error("no data for " + m[j]);
+                }
+                wfc[m[j]] = c;
+              }
+            }
+            if (s.op == "V") cycle();
+          } else if (s.op == "Shift") {
+            std::size_t n = 0;
+            for (const auto& [k, v] : ps) n = std::max(n, v.size());
+            for (std::size_t k = 0; k < n; ++k) exec(s.body, ps, k);
+          } else if (s.op == "Macro" || s.op == "Call") {
+            exec(p.procs.at(s.name), s.assigns, 0);
+            if (s.name == "load_unload") {
+              std::vector<bool> now;
+              for (auto w : st) now.push_back(w & 1);
+              run.loaded.push_back(now);
+            }
+          }
+        }
+      };
+  exec(p.pattern, {}, 0);
+  return run;
+}
+
+// ATPG on a scan netlist with scan enable held off, STIL out, then the STIL run
+// cycle by cycle: every compare must pass and every load must leave exactly
+// the pattern's flop values in the flops.
+void check_stil_round_trip(const rith::Netlist& nl, const rith::TraceResult& tr, const rith::StilConfig& sc,
+                           const char* what) {
+  rith::AtpgConfig ac;
+  ac.hold = sc.hold;
+  ac.hold[sc.se_port] = !sc.se_active_high;
+  const auto r = rith::run_atpg(nl, ac);
+  CHECK(r.errors.empty() && r.aborted == 0 && !r.patterns.empty());
+  std::ostringstream os;
+  const auto sum = rith::write_stil_patterns(os, nl, tr, r.patterns, sc);
+  CHECK(sum.patterns == r.patterns.size());
+  const auto run = run_stil(nl, os.str(), 7);
+  CHECK(run.mismatches == 0);
+  if (run.mismatches) std::cerr << "  " << what << ": " << run.first_mismatch << "\n";
+  CHECK(run.compares > r.patterns.size());
+  CHECK(run.loaded.size() == r.patterns.size() + 1);
+  const std::size_t pis = nl.inputs().size();
+  for (std::size_t k = 0; k < r.patterns.size() && k < run.loaded.size(); ++k)
+    for (std::size_t i = 0; i < nl.flops().size(); ++i) {
+      const bool ok = run.loaded[k][i] == (r.patterns[k][pis + i] == 1);
+      CHECK(ok);
+      if (!ok) {
+        std::cerr << "  " << what << ": pattern " << k << " loads the wrong value into "
+                  << nl.gate(nl.flops()[i]).name << "\n";
+        return;
+      }
+    }
+  // The check can fail: flip one expected value.
+  std::string bad = os.str();
+  const auto at = bad.find("\"_po\" = ", bad.find("Call \"capture\""));
+  const auto pos = bad.find_first_of("LH", at + 8);
+  bad[pos] = bad[pos] == 'L' ? 'H' : 'L';
+  CHECK(run_stil(nl, bad, 7).mismatches == 1);
+}
+
+// Two chains in Yosys cells: an inversion inside chain 1, an inverting scan-out
+// on chain 2, chains of different lengths, a tie-off and a held test-mode pin.
+const char* kScanYosys = R"(
+module sc(clk, se, si1, si2, a, b, tm, so1, so2, y);
+  input clk, se, si1, si2, a, b, tm;
+  output so1, so2, y;
+  wire q0, q1, q2, q3, d0, d1, d2, d3, m0, m1, m2, m3, nq0, t2, k1, nq3, ty;
+  assign k1 = 1'h1;
+  \$_XOR_ x0 (.A(a), .B(q2), .Y(d0));
+  \$_MUX_ s0 (.A(d0), .B(si1), .S(se), .Y(m0));
+  \$_DFF_P_ f0 (.C(clk), .D(m0), .Q(q0));
+  \$_NOT_ n0 (.A(q0), .Y(nq0));
+  \$_AND_ x1 (.A(q0), .B(b), .Y(d1));
+  \$_MUX_ s1 (.A(d1), .B(nq0), .S(se), .Y(m1));
+  \$_DFF_P_ f1 (.C(clk), .D(m1), .Q(q1));
+  \$_OR_ x2a (.A(q1), .B(a), .Y(t2));
+  \$_AND_ x2 (.A(t2), .B(tm), .Y(d2));
+  \$_MUX_ s2 (.A(d2), .B(q1), .S(se), .Y(m2));
+  \$_DFF_P_ f2 (.C(clk), .D(m2), .Q(q2));
+  \$_XOR_ x3 (.A(q0), .B(k1), .Y(d3));
+  \$_MUX_ s3 (.A(d3), .B(si2), .S(se), .Y(m3));
+  \$_DFF_P_ f3 (.C(clk), .D(m3), .Q(q3));
+  \$_NOT_ n3 (.A(q3), .Y(nq3));
+  \$_AND_ xy (.A(q1), .B(tm), .Y(ty));
+  \$_OR_ oy (.A(ty), .B(b), .Y(y));
+  assign so1 = q2;
+  assign so2 = nq3;
+endmodule
+)";
+
+}  // namespace
+
+TEST(stil_patterns_run_on_the_netlist) {
+  {
+    const auto nl = verilog_str(kScanYosys);
+    rith::TraceConfig tc;
+    tc.se_port = "se";
+    tc.tie = {{"tm", true}};
+    const auto tr = rith::trace_scan_chains(nl, tc);
+    CHECK(tr.chains.size() == 2 && tr.off_chain.empty() && tr.broken.empty());
+    rith::StilConfig sc;
+    sc.se_port = "se";
+    sc.hold = {{"tm", true}};
+    check_stil_round_trip(nl, tr, sc, "yosys scan netlist");
+    std::ostringstream os;
+    rith::write_stil_patterns(os, nl, tr, {}, sc);
+    CHECK(os.str().find("ScanInversion 1;") != std::string::npos);  // chain 2
+  }
+  {
+    // A library netlist through rith's own scan insertion, two chains.
+    const auto lib = tiny_lib();
+    auto d = design_file("dc_style.v");
+    rith::ScanConfig cfg;
+    cfg.chains = 2;
+    const auto ins = rith::insert_scan(d, lib, cfg);
+    const auto el = rith::elaborate(d, &lib);
+    rith::TraceConfig tc;
+    tc.se_port = ins.se_port;
+    const auto tr = rith::trace_scan_chains(el.netlist, tc);
+    CHECK(tr.chains.size() == 2 && tr.off_chain.empty());
+    rith::StilConfig sc;
+    sc.se_port = ins.se_port;
+    sc.hold = {{"rst_n", true}};
+    check_stil_round_trip(el.netlist, tr, sc, "dc_style with 2 chains");
+  }
+  {
+    // Not full scan, or falling-edge flops: refused.
+    const auto lib = tiny_lib();
+    auto d = design_file("scan_domains.v");
+    const auto ins = rith::insert_scan(d, lib);
+    const auto el = rith::elaborate(d, &lib);
+    rith::TraceConfig tc;
+    tc.se_port = ins.se_port;
+    auto tr = rith::trace_scan_chains(el.netlist, tc);
+    rith::StilConfig sc;
+    sc.se_port = ins.se_port;
+    std::ostringstream os;
+    CHECK_THROWS(rith::write_stil_patterns(os, el.netlist, tr, {}, sc), "on no scan chain");
+    tr.off_chain.clear();
+    CHECK_THROWS(rith::write_stil_patterns(os, el.netlist, tr, {}, sc), "falling");
+  }
 }

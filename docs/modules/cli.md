@@ -20,7 +20,7 @@ no DFT logic of its own.
 | `testability <netlist>` | hardest nets by SCOAP/COP | `compute_scoap`, `compute_cop` |
 | `scan <netlist.v> -o out.v` | scan insertion | `insert_scan`, `verify_mission_mode`, `verify_shift`, the writers |
 | `tpi <netlist>` | test point selection and insertion | `select_test_points`, `random_coverage`, `insert_test_points` or `apply_test_points` |
-| `atpg <netlist>` | stuck-at test generation | `run_atpg`, `write_patterns`, or `Podem::generate` with `--trace` |
+| `atpg <netlist>` | stuck-at test generation | `run_atpg`, `write_patterns`, `trace_scan_chains` and `write_stil_patterns` with `--stil`, or `Podem::generate` with `--trace` |
 
 ## `main()`: dispatch
 
@@ -117,10 +117,14 @@ flowchart TD
   A(["atpg"]) --> B["load netlist; print reader warnings"]
   B --> C{"--trace FAULT?"}
   C -->|yes| D["find the fault by its describe() name;<br/>Podem::generate with trace;<br/>print the steps"] --> Z0(["exit 0"])
-  C -->|no| E["AtpgConfig: --backtracks (1000), --random (4096),<br/>--seed, --no-compact, --plain,<br/>--sat-conflicts (10000), --no-sat"]
-  E --> F["run_atpg; print faults, detected, redundant, aborted,<br/>what SAT solved, coverage, efficiency, patterns, time"]
+  C -->|no| E["AtpgConfig: --backtracks (1000), --random (4096),<br/>--seed, --no-compact, --plain,<br/>--sat-conflicts (10000), --no-sat, --tie (held inputs)"]
+  E --> ES{"--stil?"}
+  ES -->|yes| ET["trace the chains (--se, --se-active);<br/>hold scan enable off"] --> F
+  ES -->|no| F
+  F["run_atpg; print faults, detected, redundant, aborted,<br/>what SAT solved, coverage, efficiency, patterns, time"]
   F --> G["--show-aborted N lists aborted faults;<br/>-o writes the patterns"]
-  G --> Z(["exit 0, or 1 if run_atpg reported an internal error"])
+  G --> GS["--stil: write_stil_patterns with instance names"]
+  GS --> Z(["exit 0, or 1 if run_atpg reported an internal error"])
 ```
 
 In Design mode points are only allowed on nets that exist in the Verilog, not on the

@@ -265,7 +265,9 @@ struct Podem::Impl {
   std::vector<Lit> scratch_lits, seeds;
   std::size_t closure_cap = 2000;
 
-  Impl(const Netlist& n, bool learning) : nl(n), scoap(compute_scoap(n)), imp(n) {
+  HeldInputs held;
+
+  Impl(const Netlist& n, bool learning, const HeldInputs& hold) : nl(n), scoap(compute_scoap(n)), imp(n), held(hold) {
     const std::size_t N = nl.size();
     source_index.assign(N, SIZE_MAX);
     for (GateId i : nl.inputs()) { source_index[i] = sources.size(); sources.push_back(i); }
@@ -277,6 +279,7 @@ struct Podem::Impl {
     // Values with every input and flop at X. Constants (tie-offs) are known
     // here, so PODEM never takes them for decisions.
     base.assign(N, kX);
+    for (const auto& [h, v] : held) base[h] = v ? k1 : k0;
     for (GateId gid : nl.topo_order()) {
       const GateType t = nl.gate(gid).type;
       if (t == GateType::Input || t == GateType::Dff) continue;
@@ -680,6 +683,7 @@ struct Podem::Impl {
         r.outcome = AtpgOutcome::Detected;
         r.cube.assign(sources.size(), -1);
         for (const auto& d : stack) r.cube[source_index[d.src]] = static_cast<std::int8_t>(d.val);
+        for (const auto& [h, v] : held) r.cube[source_index[h]] = v ? 1 : 0;
         note("detected");
         return r;
       }
@@ -719,9 +723,11 @@ struct Podem::Impl {
   }
 };
 
-Podem::Podem(const Netlist& nl, bool learning) : nl_(nl) {
+Podem::Podem(const Netlist& nl, bool learning, const HeldInputs& hold) : nl_(nl) {
   if (!nl.finalized()) throw NetlistError("Podem requires a finalized netlist");
-  impl_ = std::make_shared<Impl>(nl, learning);
+  for (const auto& [h, v] : hold)
+    if (h >= nl.size() || nl.gate(h).type != GateType::Input) throw NetlistError("a held net is not an input");
+  impl_ = std::make_shared<Impl>(nl, learning, hold);
 }
 
 std::size_t Podem::learned() const { return impl_->imp.learned_count; }
@@ -749,7 +755,7 @@ PodemResult Podem::generate(const Fault& f, const PodemConfig& cfg) { return imp
 // and d at a net implies d at one of its fanouts, or the net is observed.
 class SatAtpg {
  public:
-  explicit SatAtpg(const Netlist& nl) : nl_(nl), is_obs_(nl.size(), 0), in_cone_(nl.size(), 0), in_sup_(nl.size(), 0),
+  SatAtpg(const Netlist& nl, const HeldInputs& hold) : nl_(nl), held_(hold), is_obs_(nl.size(), 0), in_cone_(nl.size(), 0), in_sup_(nl.size(), 0),
                                         gv_(nl.size(), kNone), fv_(nl.size(), kNone), dv_(nl.size(), kNone) {
     for (const auto& [name, d] : nl.outputs()) is_obs_[d] = 1;
     for (GateId ff : nl.flops()) is_obs_[nl.fanins(ff)[0]] = 1;
@@ -795,6 +801,8 @@ class SatAtpg {
     s.add_clause({sat_pos(vtrue)});
     for (GateId x : sup_) gv_[x] = s.new_var();
     for (GateId x : sup_) encode(s, x, [&](GateId f) { return sat_pos(gv_[f]); }, sat_pos(gv_[x]));
+    for (const auto& [h, v] : held_)
+      if (in_sup_[h]) s.add_clause({v ? sat_pos(gv_[h]) : sat_neg(gv_[h])});
     // Excitation.
     s.add_clause({stuck ? sat_neg(gv_[site]) : sat_pos(gv_[site])});
     if (!dff_pin) {
@@ -839,6 +847,7 @@ class SatAtpg {
     r.cube.assign(width_, -1);
     for (GateId x : sup_)
       if (source_index_[x] != SIZE_MAX) r.cube[source_index_[x]] = s.model_value(gv_[x]) ? 1 : 0;
+    for (const auto& [h, v] : held_) r.cube[source_index_[h]] = v ? 1 : 0;
     return r;
   }
 
@@ -927,6 +936,7 @@ class SatAtpg {
   }
 
   const Netlist& nl_;
+  HeldInputs held_;
   std::vector<char> is_obs_, in_cone_, in_sup_;
   std::vector<std::uint32_t> gv_, fv_, dv_;
   std::vector<GateId> cone_, sup_;
@@ -934,7 +944,8 @@ class SatAtpg {
   std::size_t width_ = 0;
 };
 
-SatTestGenerator::SatTestGenerator(const Netlist& nl) : impl_(std::make_shared<SatAtpg>(nl)) {}
+SatTestGenerator::SatTestGenerator(const Netlist& nl, const HeldInputs& hold)
+    : impl_(std::make_shared<SatAtpg>(nl, hold)) {}
 PodemResult SatTestGenerator::generate(const Fault& f, std::uint64_t conflict_limit) {
   return impl_->generate(f, conflict_limit);
 }
@@ -971,6 +982,16 @@ AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
   res.status.assign(nf, AtpgOutcome::Aborted);
   const std::size_t pis = nl.inputs().size(), nflops = nl.flops().size(), width = pis + nflops;
   std::mt19937_64 rng(cfg.seed);
+  HeldInputs hold;
+  std::vector<std::pair<std::size_t, bool>> held_pos;  // cube position, value
+  for (const auto& [name, v] : cfg.hold) {
+    const GateId g = nl.find(name);
+    if (g == kNoGate || nl.gate(g).type != GateType::Input)
+      throw NetlistError("cannot hold '" + name + "': not an input of " + nl.name);
+    hold.emplace_back(g, v);
+    for (std::size_t i = 0; i < pis; ++i)
+      if (nl.inputs()[i] == g) held_pos.emplace_back(i, v);
+  }
 
   FaultSimulator sim(nl, fl, cfg.threads);
   std::vector<TestCube> patterns;
@@ -986,6 +1007,7 @@ AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
       st.assign(nflops, 0);
       for (auto& w : pi) w = rng();
       for (auto& w : st) w = rng();
+      for (const auto& [i, v] : held_pos) pi[i] = v ? kAllOnes : 0;
       for (std::size_t k = 0; k < n; ++k) {
         for (std::size_t i = 0; i < pis; ++i) block[k][i] = static_cast<std::int8_t>(pi[i] >> k & 1);
         for (std::size_t i = 0; i < nflops; ++i) block[k][pis + i] = static_cast<std::int8_t>(st[i] >> k & 1);
@@ -1007,7 +1029,7 @@ AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
 
   // 2. PODEM for every fault still undetected. Patterns are fault-simulated in
   // blocks of 64, and each must detect the fault it was generated for.
-  Podem podem(nl, cfg.learning);
+  Podem podem(nl, cfg.learning, hold);
   res.learned = podem.learned();
   PodemConfig pc;
   pc.backtrack_limit = cfg.backtrack_limit;
@@ -1045,7 +1067,7 @@ AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
   flush();
   // 3. SAT for the faults PODEM aborted (and no pattern has detected since).
   if (cfg.sat_conflicts) {
-    SatTestGenerator sat(nl);
+    SatTestGenerator sat(nl, hold);
     for (std::size_t i = 0; i < nf; ++i) {
       if (sim.status(i) == FaultStatus::Detected || res.status[i] == AtpgOutcome::Redundant) continue;
       const auto r = sat.generate(fl.faults[i], cfg.sat_conflicts);

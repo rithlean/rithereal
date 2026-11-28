@@ -51,6 +51,7 @@
 
 #include <cstdint>
 #include <iosfwd>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -93,10 +94,15 @@ struct PodemResult {
   std::vector<std::string> trace;
 };
 
+// Inputs held at a fixed value in every pattern: scan enable off in capture,
+// resets inactive, test-mode pins. Neither engine decides on them, and the
+// cubes they return carry the held values.
+using HeldInputs = std::vector<std::pair<GateId, bool>>;
+
 class Podem {
  public:
   // `learning` runs SOCRATES static learning once, up front.
-  explicit Podem(const Netlist& nl, bool learning = true);
+  explicit Podem(const Netlist& nl, bool learning = true, const HeldInputs& hold = {});
   PodemResult generate(const Fault& f, const PodemConfig& cfg = {});
   const Netlist& netlist() const { return nl_; }
   std::size_t learned() const;
@@ -115,7 +121,7 @@ class Podem {
 class SatAtpg;
 class SatTestGenerator {
  public:
-  explicit SatTestGenerator(const Netlist& nl);
+  explicit SatTestGenerator(const Netlist& nl, const HeldInputs& hold = {});
   PodemResult generate(const Fault& f, std::uint64_t conflict_limit = 0);
 
  private:
@@ -132,6 +138,7 @@ struct AtpgConfig {
   std::uint64_t sat_conflicts = 10000; // SAT for faults PODEM aborts, per fault; 0 = no SAT
   std::uint64_t seed = 1;              // random phase and X fill
   unsigned threads = 0;                // fault simulation threads
+  std::map<std::string, bool> hold;    // inputs held at a value in every pattern (see HeldInputs)
 };
 
 struct AtpgResult {

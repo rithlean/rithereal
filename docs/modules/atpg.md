@@ -209,6 +209,15 @@ flowchart TD
 proved-redundant faults over all faults: it says how much of the work ATPG finished.
 Both are reported on uncollapsed faults.
 
+## Held inputs
+
+`AtpgConfig::hold` (`rith atpg --tie NAME=0|1`) fixes inputs at a value in every
+pattern: scan enable off during capture, resets inactive, test-mode pins. PODEM starts
+with those inputs already set, so it never decides on them; the SAT formula gets a unit
+clause for each; random patterns get the values too. A test is found exactly when one
+exists with those values (checked against brute force on 120 random circuits). With
+`--stil` the scan enable is held off automatically; see [STIL patterns](stil.md).
+
 ## Choices the paper leaves open
 
 These are documented in the header and kept stable so traces are reproducible:
@@ -237,4 +246,4 @@ observation stop): each one makes it fail.
 - The SAT formula is built from scratch for each fault; incremental solving would be
   faster on large designs.
 - PODEM runs on one thread; only fault simulation uses several.
-- Patterns are written as plain text; STIL patterns are planned.
+- Patterns are written as plain text (`-o`) or as [STIL](stil.md) for a scan netlist (`--stil`).

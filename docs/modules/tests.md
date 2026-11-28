@@ -53,6 +53,7 @@ flowchart TD
 | Test point insertion | `tpi_cop_matches_the_inserted_logic`, `tpi_raises_random_pattern_coverage`, `tpi_skips_dead_logic`, `tpi_fixed_inputs_hold_their_value`, `tpi_design_insertion_keeps_mission_mode` | |
 | ATPG | `podem_matches_brute_force_on_benchmarks`, `podem_matches_brute_force_on_random_circuits`, `learned_implications_are_true`, `podem_decides_only_on_inputs_and_traces`, `atpg_flow_on_benchmarks`, `sat_atpg_matches_brute_force` | `c17.bench`, `s27.bench`, 150 (300 for SAT) generated circuits |
 | SAT solver | `sat_solver_matches_brute_force` (3000 random formulas), `sat_solver_pigeonhole_is_unsat` | |
+| Held inputs and STIL | `atpg_respects_held_inputs`, `stil_patterns_run_on_the_netlist` (a STIL interpreter runs the file cycle by cycle on the netlist) | Yosys-cell scan netlist in the test, `dc_style.v`, `scan_domains.v` |
 
 Several tests compare a fast method with a slow, obviously correct one: the fault
 simulator against brute-force simulation of each fault, COP against exhaustive

@@ -1,0 +1,101 @@
+# STIL test patterns
+
+Files: `include/rith/stil.hpp`, `src/stil.cpp`. Command: `rith atpg ... --stil out.stil`.
+
+[Back to the index](../README.md) · [Architecture](../architecture.md)
+
+## What it is for
+
+ATPG works on the [full-scan view](../README.md#words-used-on-these-pages): every flop is
+an input it can set and an output it can read. A tester cannot do that directly. It
+has to **shift** each pattern's flop values in through the scan chains, apply the
+inputs, pulse the clock once to **capture**, and shift the result out to compare it.
+STIL (IEEE 1450) is the standard file for exactly that sequence, with the expected
+value of every output at every compare. Testers, TestMAX (TetraMAX), Tessent and
+simulators read it.
+
+```sh
+rith --lib cells.lib atpg dc_scan.v --tie rst_n=1 --stil patterns.stil
+rith --lib cells.lib atpg dc_scan.v --se scan_en --se-active 1 --tie test_mode=1 --stil patterns.stil
+```
+
+The chains come from [chain tracing](chains.md), so the netlist can come from rith's
+own [scan insertion](scan.md), Design Compiler, Genus or any other tool.
+
+## The flow
+
+```mermaid
+flowchart TD
+  A(["rith atpg x.v --stil p.stil"]) --> T["trace_scan_chains: scan enable (found or --se),<br/>--tie inputs held"]
+  T --> H["ATPG with held inputs:<br/>scan enable off, every --tie value"]
+  H --> W["write_stil_patterns"]
+  W --> C1{"full scan? every flop on a chain,<br/>rising-edge clock from an input port?"}
+  C1 -->|no| E(["error: what is missing"])
+  C1 -->|yes| P["for each pattern: good-machine simulation<br/>(outputs and captured values)"]
+  P --> S(["STIL: Signals, SignalGroups, ScanStructures, Timing,<br/>Procedures, MacroDefs, Pattern"])
+```
+
+**Held inputs.** During capture the scan enable must be off, and resets and test-mode
+pins must sit at their test value. ATPG is told the same (`AtpgConfig::hold`): neither
+PODEM nor SAT decides on a held input, and every pattern carries its held values. So
+the coverage ATPG reports is the coverage of the patterns as the tester applies them.
+Faults that can only show up with scan enable on (on the scan-in paths) are reported
+as redundant in capture; shifting the chains tests them.
+
+## What the file says
+
+| Block | Contents |
+|---|---|
+| `Signals` | every input (`In`) and output (`Out`); scan-in and scan-out ports marked |
+| `SignalGroups` | `_pi` (inputs but clocks), `_po` (outputs), `_clk`, `_si`, `_so` |
+| `ScanStructures` | one `ScanChain` per traced chain: length, ports, `ScanInversion`, cells in shift order (`!` where the data inverts), master clock |
+| `Timing` | one 100 ns cycle: inputs at 0 ns, outputs strobed at 40 ns, clock pulse 45 to 55 ns |
+| `Procedures` | `load_unload`: scan enable on, `Shift` with a clock pulse per bit; `capture`: force `_pi` with clocks at 0, measure `_po`, then pulse the clocks |
+| `MacroDefs` | `test_setup`: clocks 0, scan enable off, held inputs |
+| `Pattern` | per pattern: `load_unload` (previous pattern's expected scan-out, this pattern's scan-in), then `capture` (inputs, expected outputs); a last `load_unload` unloads the final pattern |
+
+### Bit order and inversion
+
+The first character of a scan-in string is shifted first, so after the last shift it
+sits in the cell next to scan-out. The first character of a scan-out string is the
+cell next to scan-out (it is visible before the first shift). For the cell at position
+*k* (0 next to scan-in) of a chain of length *n*, shifted with *L* clocks (the longest
+chain):
+
+| | Formula |
+|---|---|
+| scan-in character *t* | the cell's wanted value, inverted if the path from scan-in to the cell inverts, for *k* = *L* - 1 - *t*; `0` padding when *k* ≥ *n* (it falls out at scan-out) |
+| scan-out character *t* | the cell's captured value, inverted if the path from the cell to scan-out inverts, for *k* = *n* - 1 - *t*; `X` padding when *t* ≥ *n* |
+
+## Checking it
+
+A STIL file can be internally consistent and still wrong: a cell order reversed, an
+inversion lost, a clock left on. So the [tests](tests.md) do what a tester does. They
+contain a small STIL interpreter that reads the file (signal groups, procedures with
+`C`, `V`, `Shift`, `Call` parameters) and runs it cycle by cycle on the netlist itself.
+Shifting goes through the real scan multiplexers with scan enable on, not through the
+traced chain model. Every `L`/`H` compare must pass, after each load the flops must
+hold exactly the pattern's values, and flipping one expected value must give exactly
+one mismatch.
+
+The netlists: two hand-made chains in Yosys cells (an inversion inside one chain, an
+inverting scan-out, chains of different lengths, a tie-off, a held test-mode pin) and
+`dc_style.v` through rith's scan insertion with two chains. Four deliberate bugs in the
+writer (each inversion, the padding side, the clock in capture) each make the test
+fail. The interpreter found one real bug while this was written: a waveform stays
+until it is changed, so the clock left at `P` by the last shift pulsed again in the
+first capture cycle.
+
+An outside check is the next step: load the file into TestMAX (`set_patterns
+-external patterns.stil`, `run_simulation`) or Tessent, which simulate it with their
+own models and report any expected value they disagree with.
+
+## Known limits
+
+- Full scan only: every flop must be on a traced chain.
+- Rising-edge flops only, with clocks straight from input ports (through buffers or
+  inverters is fine as long as the flop sees a rising edge). All clocks pulse together
+  in capture; that is right for rith's zero-delay model but a tester or STA must still
+  check paths between clock domains.
+- One capture cycle per pattern (stuck-at); no chain-test (flush) pattern yet.
+- Asynchronous sets and resets are not modelled: hold them inactive with `--tie`.

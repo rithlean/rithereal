@@ -15,8 +15,9 @@ The module has three parts:
 
 1. `Podem`: generates a test for one fault with the PODEM algorithm.
 2. `SatTestGenerator`: the same job as a SAT problem, for the faults PODEM gives up on.
-3. `run_atpg`: the whole flow for a netlist: random patterns, PODEM for what is left,
-   SAT for what PODEM aborts, compaction.
+3. `run_atpg`: the whole flow for a netlist: PODEM for each fault, with dynamic
+   compaction, SAT for what PODEM aborts, then reverse-order compaction. An optional
+   random phase can come first.
 
 Everything works in the [full-scan view](../README.md#words-used-on-these-pages):
 inputs and flops are what the tester sets, outputs and flop D inputs are what it reads.
@@ -190,20 +191,65 @@ a PODEM pattern and must detect its fault.
 ```mermaid
 flowchart TD
   A(["run_atpg(netlist)"]) --> FL["collapsed fault list"]
-  FL --> R["random phase: blocks of 64 patterns;<br/>keep only patterns that first detect a fault;<br/>stop after 8 useless blocks"]
-  R --> P["for each undetected fault: PODEM"]
+  FL --> R["optional random phase (--random N, off by default):<br/>keep only patterns that first detect a fault"]
+  R --> P["next undetected fault: PODEM"]
   P --> Q{"outcome"}
   Q -->|redundant| MR["mark redundant"]
   Q -->|aborted| MA["leave for SAT"]
-  Q -->|detected| X["fill X with random bits; add to the block"]
-  X --> BL{"64 patterns waiting?"}
-  BL -->|yes| SIM["fault-simulate the block (drops other faults too);<br/>each target must be detected, else an internal error"]
-  BL -->|no| P
+  Q -->|detected| M["dynamic compaction: try up to 200 more undetected faults<br/>with PODEM inside the test's X bits (20 backtracks each);<br/>each success fixes more bits"]
+  M --> X["fill the remaining X with random bits"]
+  X --> SIM["fault-simulate the test (drops other faults too);<br/>every fault it was built for must be detected, else an internal error"]
   SIM --> P
-  P -->|done| ST["SAT on each fault PODEM aborted and no pattern detected:<br/>redundant (proved), detected (pattern added), or still aborted"]
+  P -->|done| ST["SAT on each fault PODEM aborted and no pattern detected:<br/>redundant (proved), detected (grown the same way), or still aborted"]
   ST --> C["reverse-order compaction: replay newest first,<br/>keep only patterns that detect something new"]
   C --> Z(["AtpgResult: patterns, counts, status per fault, errors"])
 ```
+
+## Dynamic compaction
+
+Each test PODEM or SAT finds for its target fault leaves most bits as don't cares.
+Before those are filled, `run_atpg` tries to detect more faults with the same test
+(Goel and Rosales, "Test generation and dynamic compaction of tests", ITC 1979):
+
+1. Take the next undetected fault that no test is already aimed at, starting after the
+   target in fault-list order, and run PODEM with `PodemConfig::fixed` set to the test.
+   The fixed bits are assigned before the search starts, so PODEM can only set the X
+   bits. A small backtrack limit (`--merge-backtracks`, default 20) keeps a failed try
+   cheap.
+2. If PODEM finds a test, it keeps every fixed bit and detects both faults whatever the
+   remaining X bits are, so it replaces the test. The fault is added to the test's
+   targets.
+3. Stop after `--merge` tries (default 200; 0 turns merging off), then fill the X bits
+   with random values. The random fill catches more faults by chance.
+
+Every test is fault-simulated right away, so the next target is never a fault the last
+test already caught. Failing inside a fixed test proves nothing about the fault, so
+PODEM reports Aborted there, never Redundant.
+
+The effect on pattern count (same coverage, every run 0 aborted):
+
+| Circuit | Before: random phase, one fault per test | Dynamic compaction |
+|---|---|---|
+| c2670 | 128 | 91 |
+| c7552 | 278 | 137 |
+| s1423 | 86 | 41 |
+| s5378 | 280 | 135 |
+| s9234 | 473 | 168 |
+| s13207 | 522 | 262 |
+| s15850 | 493 | 173 |
+| s35932 | 72 | 36 |
+| s38417 | 1,047 | 152 |
+| s38584 | 793 | 239 |
+| b14 | 1,080 | 786 |
+| b15 | 842 | 607 |
+
+Run time goes up (s38417: 0.9 s to 7.6 s; b14: 10 s to 65 s), since most tries fail.
+Two circuits get worse: c499 (56 to 66) and c1355 (90 to 104), XOR trees where random
+patterns are unusually good.
+
+The random phase now hurts more than it helps: its patterns each detect few faults that
+merging would have packed together, so it is off by default. It can still be faster on
+very large designs (`--random 4096`).
 
 **Coverage** is detected faults over all faults. **Efficiency** is detected plus
 proved-redundant faults over all faults: it says how much of the work ATPG finished.
@@ -241,6 +287,10 @@ encoding (no excitation, half of the difference clause, half of the MUX, no
 observation stop): each one makes it fail.
 
 ## Known limits
+
+- Merging is greedy: it picks extra faults in fault-list order. Smarter choices (faults
+  near the bits already set, or faults that conflict with few others) can save more
+  patterns. Run time grows with `--merge`.
 
 - A fault that is too hard for both PODEM and SAT within their limits stays aborted.
 - The SAT formula is built from scratch for each fault; incremental solving would be

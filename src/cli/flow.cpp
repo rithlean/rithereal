@@ -153,6 +153,8 @@ void step_atpg(Session& s, FlowState& st) {
   cfg.random_patterns = a.count("--random", cfg.random_patterns);
   cfg.seed = a.count("--seed", 1);
   cfg.compact = !a.has("--no-compact");
+  cfg.merge_tries = a.count("--merge", cfg.merge_tries);
+  cfg.merge_backtracks = a.count("--merge-backtracks", cfg.merge_backtracks);
   cfg.learning = !a.has("--plain");
   cfg.sat_conflicts = a.count("--sat-conflicts", cfg.sat_conflicts);
   if (a.has("--no-sat")) cfg.sat_conflicts = 0;

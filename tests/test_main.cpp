@@ -1067,6 +1067,104 @@ TEST(atpg_respects_held_inputs) {
   CHECK_THROWS(rith::run_atpg(nl, cfg), "cannot hold");
 }
 
+// Whether some completion of cube c (its X bits filled any way) detects f.
+static bool testable_within(const rith::Netlist& nl, const rith::Fault& f, const rith::TestCube& c) {
+  const std::size_t pis = nl.inputs().size(), nfl = nl.flops().size(), n = pis + nfl;
+  rith::FaultList one;
+  one.faults = {f};
+  one.weight = {1};
+  rith::FaultSimulator sim(nl, one, 1);
+  for (std::uint64_t base = 0; base < (std::uint64_t{1} << n); base += 64) {
+    std::vector<rith::Word> pi(pis, 0), st(nfl, 0);
+    const std::uint64_t left = (std::uint64_t{1} << n) - base;
+    rith::Word valid = left >= 64 ? rith::kAllOnes : (rith::Word{1} << left) - 1;
+    for (std::uint64_t k = 0; k < 64 && base + k < (std::uint64_t{1} << n); ++k)
+      for (std::size_t i = 0; i < n; ++i) {
+        const bool v = (base + k) >> i & 1;
+        if (v) (i < pis ? pi[i] : st[i - pis]) |= rith::Word{1} << k;
+        if (c[i] >= 0 && (c[i] == 1) != v) valid &= ~(rith::Word{1} << k);  // not a completion of c
+      }
+    sim.simulate_block(pi, st, 0);
+    if (sim.detect_mask(f) & valid) return true;
+  }
+  return false;
+}
+
+TEST(podem_extends_a_fixed_cube) {
+  // Dynamic compaction asks PODEM for a test inside another test's X bits.
+  // With a complete search, it must find one exactly when some completion of
+  // the cube detects the fault; the result keeps every fixed bit and still
+  // detects the first fault. Failing is Aborted, never Redundant.
+  for (std::uint64_t seed = 1; seed <= 80; ++seed) {
+    const auto nl = small_random_netlist(4 + seed % 6, 20 + seed % 40, seed % 4, seed);
+    const auto fl = rith::build_fault_list(nl, false);
+    rith::Podem podem(nl, seed % 3 != 0);
+    rith::PodemConfig cfg;
+    cfg.backtrack_limit = 0;
+    cfg.learning = seed % 3 != 0;
+    std::size_t checked = 0;
+    for (std::size_t a = 0; a < fl.faults.size() && checked < 40; a += 3) {
+      const auto first = podem.generate(fl.faults[a], cfg);
+      if (first.outcome != rith::AtpgOutcome::Detected) continue;
+      for (std::size_t b = (a * 7 + seed) % fl.faults.size(), n = 0; n < 4; ++n, b = (b + 5) % fl.faults.size()) {
+        ++checked;
+        rith::PodemConfig fc = cfg;
+        fc.fixed = &first.cube;
+        const auto r = podem.generate(fl.faults[b], fc);
+        const bool possible = testable_within(nl, fl.faults[b], first.cube);
+        bool ok = r.outcome == (possible ? rith::AtpgOutcome::Detected : rith::AtpgOutcome::Aborted);
+        if (ok && r.outcome == rith::AtpgOutcome::Detected) {
+          for (std::size_t i = 0; i < first.cube.size(); ++i)
+            if (first.cube[i] >= 0) ok = ok && r.cube[i] == first.cube[i];
+          for (std::uint64_t fill : {std::uint64_t{0}, ~std::uint64_t{0}, std::uint64_t{0x5555555555555555}})
+            ok = ok && cube_detects(nl, fl.faults[a], r.cube, fill) && cube_detects(nl, fl.faults[b], r.cube, fill);
+        }
+        CHECK(ok);
+        if (!ok) {
+          std::cerr << "  seed " << seed << ": " << rith::describe(nl, fl.faults[b]) << " inside the test for "
+                    << rith::describe(nl, fl.faults[a]) << ": " << rith::to_string(r.outcome) << ", possible "
+                    << possible << "\n";
+          return;
+        }
+      }
+    }
+  }
+}
+
+TEST(dynamic_compaction_keeps_coverage) {
+  // Merging must never lose a fault, and every fault it adds to a test is
+  // checked by the flow's own fault simulation (r.errors).
+  std::size_t with = 0, without = 0;
+  for (std::uint64_t seed = 1; seed <= 60; ++seed) {
+    const auto nl = small_random_netlist(6 + seed % 6, 40 + seed % 40, seed % 4, seed);
+    rith::AtpgConfig cfg;
+    cfg.random_patterns = 0;
+    cfg.seed = seed;
+    cfg.merge_tries = 0;
+    const auto plain = rith::run_atpg(nl, cfg);
+    cfg.merge_tries = 1000;
+    const auto merged = rith::run_atpg(nl, cfg);
+    const bool ok = plain.errors.empty() && merged.errors.empty() && merged.detected == plain.detected &&
+                    merged.redundant == plain.redundant && merged.aborted == 0;
+    CHECK(ok);
+    if (!ok) {
+      std::cerr << "  seed " << seed << ": detected " << plain.detected << " vs " << merged.detected << ", errors "
+                << merged.errors.size() << "\n";
+      return;
+    }
+    with += merged.patterns.size();
+    without += plain.patterns.size();
+  }
+  CHECK(with < without);
+  // On a benchmark, the final pattern set re-simulated from scratch detects
+  // every fault the run reports.
+  const auto nl = load("s27.bench");
+  rith::AtpgConfig cfg;
+  cfg.random_patterns = 0;
+  const auto r = rith::run_atpg(nl, cfg);
+  CHECK(r.errors.empty() && r.merged > 0 && r.detected == r.faults);
+}
+
 TEST(learned_implications_are_true) {
   check_learned_implications(load("c17.bench"), "c17");
   check_learned_implications(load("s27.bench"), "s27");

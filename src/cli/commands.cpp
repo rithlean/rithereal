@@ -91,9 +91,11 @@ std::vector<OptionSpec> chain_search_options() {
 std::vector<OptionSpec> atpg_engine_options() {
   return {
       {"--backtracks", "N", "PODEM effort per fault; 0 = no limit", "1000", false, {}},
-      {"--random", "N", "random patterns tried first; 0 skips the random phase", "4096", false, {}},
+      {"--random", "N", "random patterns tried first (more patterns, sometimes faster)", "0", false, {}},
       {"--seed", "S", "random seed", "1", false, {}},
       {"--no-compact", "", "keep every pattern (no reverse-order compaction)", "", false, {}},
+      {"--merge", "N", "dynamic compaction: more faults tried in each test's X bits; 0 = off", "200", false, {}},
+      {"--merge-backtracks", "N", "PODEM effort for each of those faults", "20", false, {}},
       {"--plain", "", "plain PODEM, without SOCRATES learning and unique sensitization", "", false, {}},
       {"--sat-conflicts", "N", "SAT effort on the faults PODEM aborts", "10000", false, {}},
       {"--no-sat", "", "skip the SAT fallback", "", false, {}},
@@ -110,6 +112,8 @@ AtpgConfig atpg_config(const Args& a) {
   cfg.random_patterns = a.count("--random", cfg.random_patterns);
   cfg.seed = a.count("--seed", 1);
   cfg.compact = !a.has("--no-compact");
+  cfg.merge_tries = a.count("--merge", cfg.merge_tries);
+  cfg.merge_backtracks = a.count("--merge-backtracks", cfg.merge_backtracks);
   cfg.learning = !a.has("--plain");
   cfg.sat_conflicts = a.count("--sat-conflicts", cfg.sat_conflicts);
   if (a.has("--no-sat")) cfg.sat_conflicts = 0;
@@ -610,6 +614,8 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
             r.sat_detected, r.sat_redundant);
   s.print("patterns      %zu (%zu random and %zu PODEM/SAT before compaction)\n", r.patterns.size(),
           r.random_patterns_kept, r.deterministic_patterns);
+  if (cfg.merge_tries)
+    s.print("merging       %zu faults added to tests in %zu tries (dynamic compaction)\n", r.merged, r.merge_tries);
   s.print("backtracks    %zu\n", r.backtracks);
   const std::string engine = cfg.learning ? "PODEM + SOCRATES learning (" + std::to_string(r.learned) +
                                                 " learned implications) + unique sensitization"
@@ -630,6 +636,8 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
   j["patterns"] = r.patterns.size();
   j["random_patterns_kept"] = r.random_patterns_kept;
   j["deterministic_patterns"] = r.deterministic_patterns;
+  j["merge_tries"] = r.merge_tries;
+  j["merged"] = r.merged;
   j["backtracks"] = r.backtracks;
   j["backtrack_limit"] = cfg.backtrack_limit;
   j["sat_conflicts"] = static_cast<unsigned long long>(cfg.sat_conflicts);

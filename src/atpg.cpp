@@ -663,8 +663,17 @@ struct Podem::Impl {
     trace = cfg.trace ? &r.trace : nullptr;
     use_us = cfg.learning;
     setup(flt);
+    if (cfg.fixed) {
+      const TestCube& fx = *cfg.fixed;
+      if (fx.size() != sources.size()) throw std::invalid_argument("PODEM: fixed cube has the wrong width");
+      for (std::size_t k = 0; k < sources.size(); ++k)
+        if (fx[k] >= 0 && g[sources[k]] == kX) assign(sources[k], fx[k] ? k1 : k0);
+    }
+    // Within a fixed cube, running out of choices only means this cube cannot
+    // be extended to the fault.
+    const AtpgOutcome exhausted = cfg.fixed ? AtpgOutcome::Aborted : AtpgOutcome::Redundant;
     if (!static_requirements()) {
-      r.outcome = AtpgOutcome::Redundant;
+      r.outcome = exhausted;
       if (trace) trace->push_back("fault " + describe(nl, flt));
       if (trace) trace->push_back("necessary assignments conflict: redundant");
       return r;
@@ -682,6 +691,7 @@ struct Podem::Impl {
       if (detected()) {
         r.outcome = AtpgOutcome::Detected;
         r.cube.assign(sources.size(), -1);
+        if (cfg.fixed) r.cube = *cfg.fixed;
         for (const auto& d : stack) r.cube[source_index[d.src]] = static_cast<std::int8_t>(d.val);
         for (const auto& [h, v] : held) r.cube[source_index[h]] = v ? 1 : 0;
         note("detected");
@@ -704,8 +714,8 @@ struct Podem::Impl {
         stack.pop_back();
       }
       if (stack.empty()) {
-        r.outcome = AtpgOutcome::Redundant;
-        note("search space exhausted: redundant");
+        r.outcome = exhausted;
+        note(cfg.fixed ? "no test within the fixed cube" : "search space exhausted: redundant");
         return r;
       }
       if (cfg.backtrack_limit && r.backtracks >= cfg.backtrack_limit) {
@@ -1027,8 +1037,9 @@ AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
   }
   res.random_patterns_kept = patterns.size();
 
-  // 2. PODEM for every fault still undetected. Patterns are fault-simulated in
-  // blocks of 64, and each must detect the fault it was generated for.
+  // 2. PODEM for every fault still undetected, each test grown by dynamic
+  // compaction. Tests are fault-simulated (one at a time with merging, else in
+  // blocks of 64), and each must detect every fault it was built for.
   Podem podem(nl, cfg.learning, hold);
   res.learned = podem.learned();
   PodemConfig pc;
@@ -1036,6 +1047,36 @@ AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
   pc.learning = cfg.learning;
   std::vector<TestCube> pending;
   std::vector<std::size_t> targets;
+  // Faults some pending (not yet simulated) test is meant to detect.
+  std::vector<char> claimed(nf, 0);
+  // Dynamic compaction: grow cube c (made for fault `primary`) with more
+  // undetected faults, each found by PODEM inside c's don't-care bits. Every
+  // fault added becomes a target that the fault simulation checks.
+  // With merging, simulate each test at once, so the next one never targets a
+  // fault the last one's X fill already caught.
+  const std::size_t flush_at = cfg.merge_tries ? 1 : 64;
+  PodemConfig mc = pc;
+  mc.backtrack_limit = cfg.merge_backtracks;
+  auto grow = [&](TestCube& c, std::size_t primary) {
+    targets.push_back(primary);
+    claimed[primary] = 1;
+    if (!cfg.merge_tries) return;
+    std::size_t tries = 0;
+    for (std::size_t j = 0; j < nf && tries < cfg.merge_tries; ++j) {
+      const std::size_t k = (primary + 1 + j) % nf;
+      if (claimed[k] || sim.status(k) == FaultStatus::Detected || res.status[k] == AtpgOutcome::Redundant) continue;
+      ++tries;
+      mc.fixed = &c;
+      const auto r = podem.generate(fl.faults[k], mc);
+      res.backtracks += r.backtracks;
+      if (r.outcome != AtpgOutcome::Detected) continue;
+      c = r.cube;
+      targets.push_back(k);
+      claimed[k] = 1;
+      ++res.merged;
+    }
+    res.merge_tries += tries;
+  };
   auto flush = [&] {
     if (pending.empty()) return;
     pack(pending, 0, pending.size(), pis, nflops, pi, st);
@@ -1045,11 +1086,12 @@ AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
         res.errors.push_back("pattern for " + describe(nl, fl.faults[targets[k]]) + " does not detect it");
     patterns.insert(patterns.end(), pending.begin(), pending.end());
     res.deterministic_patterns += pending.size();
+    for (std::size_t t : targets) claimed[t] = 0;
     pending.clear();
     targets.clear();
   };
   for (std::size_t i = 0; i < nf; ++i) {
-    if (sim.status(i) == FaultStatus::Detected) continue;
+    if (sim.status(i) == FaultStatus::Detected || claimed[i]) continue;
     const auto r = podem.generate(fl.faults[i], pc);
     res.backtracks += r.backtracks;
     if (r.outcome == AtpgOutcome::Redundant) {
@@ -1058,18 +1100,18 @@ AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
     }
     if (r.outcome == AtpgOutcome::Aborted) continue;
     TestCube c = r.cube;
+    grow(c, i);
     for (auto& v : c)
       if (v < 0) v = static_cast<std::int8_t>(rng() & 1);
     pending.push_back(std::move(c));
-    targets.push_back(i);
-    if (pending.size() == 64) flush();
+    if (pending.size() >= flush_at) flush();
   }
   flush();
   // 3. SAT for the faults PODEM aborted (and no pattern has detected since).
   if (cfg.sat_conflicts) {
     SatTestGenerator sat(nl, hold);
     for (std::size_t i = 0; i < nf; ++i) {
-      if (sim.status(i) == FaultStatus::Detected || res.status[i] == AtpgOutcome::Redundant) continue;
+      if (sim.status(i) == FaultStatus::Detected || claimed[i] || res.status[i] == AtpgOutcome::Redundant) continue;
       const auto r = sat.generate(fl.faults[i], cfg.sat_conflicts);
       ++res.sat_calls;
       if (r.outcome == AtpgOutcome::Redundant) {
@@ -1080,11 +1122,11 @@ AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
       if (r.outcome == AtpgOutcome::Aborted) continue;
       ++res.sat_detected;
       TestCube c = r.cube;
+      grow(c, i);
       for (auto& v : c)
         if (v < 0) v = static_cast<std::int8_t>(rng() & 1);
       pending.push_back(std::move(c));
-      targets.push_back(i);
-      if (pending.size() == 64) flush();
+      if (pending.size() >= flush_at) flush();
     }
     flush();
   }

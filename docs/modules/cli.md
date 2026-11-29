@@ -291,7 +291,7 @@ flowchart TD
   A(["atpg"]) --> B["load netlist; print reader warnings"]
   B --> C{"--trace FAULT?"}
   C -->|yes| D["find the fault by its describe() name;<br/>Podem::generate with trace;<br/>print the steps"] --> Z0(["exit 0"])
-  C -->|no| E["AtpgConfig: --backtracks (1000), --random (4096),<br/>--seed, --no-compact, --plain,<br/>--sat-conflicts (10000), --no-sat, --tie (held inputs)"]
+  C -->|no| E["AtpgConfig: --backtracks (1000), --random (0),<br/>--merge (200), --merge-backtracks (20),<br/>--seed, --no-compact, --plain,<br/>--sat-conflicts (10000), --no-sat, --tie (held inputs)"]
   E --> ES{"--stil?"}
   ES -->|yes| ET["trace the chains (--se, --se-active);<br/>hold scan enable off"] --> F
   ES -->|no| F

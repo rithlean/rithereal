@@ -143,7 +143,7 @@ point would not help):
 ### Test generation (ATPG)
 
 ```sh
-build/rith atpg design.bench -o patterns.txt          # random patterns, PODEM, SAT, then compaction
+build/rith atpg design.bench -o patterns.txt          # PODEM with dynamic compaction, SAT, then compaction
 build/rith atpg design.bench --trace "n12 SA0"        # every PODEM step for one fault
 build/rith atpg design.bench --plain                  # plain PODEM, without the SOCRATES additions
 build/rith atpg design.bench --no-sat                 # no SAT stage (--sat-conflicts N sets its limit)
@@ -171,7 +171,9 @@ through the real scan multiplexers, and every compare must pass. See
   effect must pass through need non-controlling values). These necessary assignments are
   closed under direct and learned implications; a conflict proves the fault redundant
   without searching, or forces an early backtrack.
-- Every PODEM pattern is fault-simulated and must detect its target, and the final set is
+- **Dynamic compaction**: each new test is grown with more faults, found by PODEM inside
+  its don't-care bits, before X fill (s38417: 1,047 patterns down to 152). Every test is
+  fault-simulated and must detect each fault it was built for, and the final set is
   compacted by reverse-order fault simulation.
 - Correctness is checked against brute force: on every fault of c17, s27 and 150 random
   circuits with every gate type, PODEM with no backtrack limit must say detected exactly
@@ -214,7 +216,7 @@ The "+ SOCRATES" column is what reached SAT, i.e. aborted by PODEM and not detec
 | Simulation | 64-pattern bit-parallel, full-scan view | |
 | Faults | Single stuck-at on stems and fanout branches; equivalence collapsing; faults in unobservable logic counted separately | Transition faults, dominance collapsing |
 | Fault simulation | Parallel-pattern single-fault propagation, event-driven, fault dropping, multi-threaded; checked against brute force | |
-| ATPG | Stuck-at, full scan: random phase, PODEM with SCOAP backtrace and X-path check, SOCRATES static learning and unique sensitization, SAT for aborted faults, redundancy proofs, reverse-order compaction, plain-text and STIL patterns (full scan, held inputs, chain test with scan-path fault credit), decision trace | FAN multiple backtrace, falling-edge capture, transition faults, sequential ATPG |
+| ATPG | Stuck-at, full scan: random phase, PODEM with SCOAP backtrace and X-path check, SOCRATES static learning and unique sensitization, SAT for aborted faults, redundancy proofs, dynamic and reverse-order compaction, plain-text and STIL patterns (full scan, held inputs, chain test with scan-path fault credit), decision trace | FAN multiple backtrace, falling-edge capture, transition faults, sequential ATPG |
 | Testability | SCOAP CC0/CC1/CO and COP probability/observability, full-scan view | |
 | Test points | Observe, control-0, control-1; greedy COP selection re-aimed by fault simulation; insertion with library cells, mission-mode check | ML-guided selection (Phase 3b), timing-aware placement of points |
 | Scan insertion | Mux-D scan on library cells; function-based scan cell matching; clock-domain and edge grouping; balanced chains; restitching existing scan cells; DEF SCANCHAINS, STIL, Tessent outputs; mission-mode and shift checks | Lockup latches for mixed-clock chains, test-mode control of gated clocks and async set/reset, LSSD and clocked scan, compression |

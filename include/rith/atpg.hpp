@@ -77,6 +77,11 @@ struct PodemConfig {
   // dynamic unique sensitization, closed under direct and learned implications.
   // false gives plain PODEM.
   bool learning = true;
+  // Dynamic compaction: the sources this cube specifies are fixed, and the
+  // search may only set its X positions. With a fixed cube a failed search
+  // proves nothing about the fault, so it is reported as Aborted, never
+  // Redundant. Must have one entry per source (inputs then flops).
+  const TestCube* fixed = nullptr;
 };
 
 // n = v implies m = w, for every input assignment (found by static learning).
@@ -130,10 +135,17 @@ class SatTestGenerator {
 
 // ---- the whole flow ----
 struct AtpgConfig {
-  std::size_t random_patterns = 4096;  // random phase first; 0 skips it
+  // Random phase first; 0 (the default) skips it. Random patterns detect easy
+  // faults fast but leave many patterns; dynamic compaction does better alone.
+  std::size_t random_patterns = 0;
   std::size_t random_patience = 8;     // stop the random phase after this many useless blocks of 64
   std::size_t backtrack_limit = 1000;
   bool compact = true;                 // reverse-order fault simulation drops useless patterns
+  // Dynamic compaction: after each new test, PODEM tries to detect up to this
+  // many more undetected faults inside the test's don't-care bits, before X
+  // fill. 0 turns it off (one fault per test).
+  std::size_t merge_tries = 200;
+  std::size_t merge_backtracks = 20;   // PODEM backtrack limit for each of those tries
   bool learning = true;                // SOCRATES-style learning and unique sensitization
   std::uint64_t sat_conflicts = 10000; // SAT for faults PODEM aborts, per fault; 0 = no SAT
   std::uint64_t seed = 1;              // random phase and X fill
@@ -148,6 +160,7 @@ struct AtpgResult {
   std::size_t uncollapsed = 0, detected_uncollapsed = 0, redundant_uncollapsed = 0;
   std::size_t random_patterns_kept = 0;  // of `patterns`, before compaction
   std::size_t deterministic_patterns = 0;
+  std::size_t merge_tries = 0, merged = 0;  // dynamic compaction: faults tried, faults added to a test
   std::size_t backtracks = 0;
   std::size_t learned = 0;           // implications found by static learning
   std::size_t sat_calls = 0, sat_detected = 0, sat_redundant = 0;  // the SAT stage

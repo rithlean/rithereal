@@ -320,7 +320,9 @@ int Session::run_script_text(const std::string& text, const std::string& filenam
         for (std::size_t k = 1; k < w.size(); ++k) add_session_library(w[k]);
       } else if (find_command(cmd)) {
         code = run_command(w);
-        if (code) err_ << "error: " << where << ": '" << cmd << "' failed (exit code " << code << ")\n";
+        // (In the shell the command's own error line is enough.)
+        if (code && filename != "shell")
+          err_ << "error: " << where << ": '" << cmd << "' failed (exit code " << code << ")\n";
       } else {
         std::vector<std::string> all = {"set", "puts", "source", "foreach", "cd", "exit", "read_liberty", "help"};
         for (const auto& c : commands()) all.push_back(c.name);

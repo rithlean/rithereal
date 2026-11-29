@@ -448,6 +448,7 @@ ScanConfig scan_config(const Args& a) {
 }
 
 int cmd_scan(Session& s, const Args& a) {
+  if (a.pos.empty()) return run_on_loaded(s, a, "scan");
   if (!s.library()) throw UsageError("scan needs the cell library: rith scan design.v --lib cells.lib -o out.v");
   const std::string in = a.pos[0];
   const std::string out = a.text("-o");
@@ -534,6 +535,7 @@ bool tpi_insert_design(Session& s, Design& d, const Netlist& nl, const TpiResult
 namespace {
 
 int cmd_tpi(Session& s, const Args& a) {
+  if (a.pos.empty()) return run_on_loaded(s, a, "tpi");
   const std::string in = a.pos[0];
   const bool design_mode = s.library() && is_verilog(in);
   Design d;
@@ -587,13 +589,15 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
   // STIL patterns: find the chains, and hold scan enable off in capture.
   TraceConfig tc;
   TraceResult tr;
-  if (!req.stil_file.empty()) {
+  const bool chains = !req.stil_file.empty() || req.through_chains;
+  if (chains) {
     tr = find_chains(nl, req.chains, tc);
     if (tr.chains.empty()) throw std::runtime_error("--stil: no scan chains found from scan enable " + tc.se_port);
     cfg.hold[tc.se_port] = !tc.se_active_high;
   }
   const auto t0 = std::chrono::steady_clock::now();
   AtpgRun run;
+  run.chains = chains;
   run.r = run_atpg(nl, cfg);
   const auto& r = run.r;
   const double secs = seconds_since(t0);
@@ -667,16 +671,29 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
     write_text_file(s, req.patterns_file, [&](std::ostream& o) { write_patterns(o, nl, r.patterns); });
     j["patterns_file"] = req.patterns_file;
   }
-  if (!req.stil_file.empty()) {
+  if (chains) {
     StilConfig sc;
     sc.se_port = tc.se_port;
     sc.se_active_high = tc.se_active_high;
     sc.hold = req.cfg.hold;
     sc.cell_names = loaded.inst_of;
-    StilSummary sum;
-    write_text_file(s, req.stil_file, [&](std::ostream& o) { sum = write_stil_patterns(o, nl, tr, r.patterns, sc); });
-    s.print("stil          %s: chain test + %zu patterns, %zu chain(s), longest %zu, %zu tester cycles\n",
-            req.stil_file.c_str(), sum.patterns, sum.chains, sum.longest, sum.tester_cycles);
+    Json& st = j["stil"];
+    if (!req.stil_file.empty()) {
+      StilSummary sum;
+      write_text_file(s, req.stil_file,
+                      [&](std::ostream& o) { sum = write_stil_patterns(o, nl, tr, r.patterns, sc); });
+      s.print("stil          %s: chain test + %zu patterns, %zu chain(s), longest %zu, %zu tester cycles\n",
+              req.stil_file.c_str(), sum.patterns, sum.chains, sum.longest, sum.tester_cycles);
+      st["file"] = req.stil_file;
+      st["patterns"] = sum.patterns;
+      st["chains"] = sum.chains;
+      st["longest"] = sum.longest;
+      st["tester_cycles"] = sum.tester_cycles;
+    } else {
+      s.print("chains        %zu traced from %s, scan enable held off in capture\n", tr.chains.size(),
+              tc.se_port.c_str());
+      st["chains"] = tr.chains.size();
+    }
     // Faults on the scan paths: the capture patterns cannot see them (scan
     // enable is off), the chain test can.
     std::vector<Fault> left;
@@ -693,14 +710,8 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
     const double cov = 100.0 * static_cast<double>(r.detected_uncollapsed + w) / static_cast<double>(r.uncollapsed);
     s.print("chain test    detects %zu of the %zu faults capture patterns do not (scan paths)\n", n, left.size());
     s.print("coverage      %.2f%% fault coverage with the chain test (uncollapsed)\n", cov);
-    Json& st = j["stil"];
-    st["file"] = req.stil_file;
     st["scan_enable"] = tc.se_port;
     st["scan_enable_active_high"] = tc.se_active_high;
-    st["patterns"] = sum.patterns;
-    st["chains"] = sum.chains;
-    st["longest"] = sum.longest;
-    st["tester_cycles"] = sum.tester_cycles;
     st["chain_test_detects"] = n;
     st["coverage_with_chain_test_pct"] = cov;
     Json& rest = st["not_by_chain_test"] = Json::array();
@@ -710,39 +721,45 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
         if (req.show_chain_left) s.print("  not by chain test: %s\n", d.c_str());
         rest.push_back(d);
       }
+    run.trace = std::move(tr);
+    run.stil = std::move(sc);
+    run.coverage_with_chain_test = cov;
   }
   return run;
+}
+
+int trace_fault(Session& s, const Netlist& nl, const std::string& t, const Args& a) {
+  // Trace PODEM on one fault, named as `describe` prints it, e.g. "n12 SA0".
+  const auto fl = build_fault_list(nl, false);
+  for (const auto& f : fl.faults)
+    if (describe(nl, f) == t) {
+      const bool learning = !a.has("--plain");
+      Podem podem(nl, learning);
+      PodemConfig pc;
+      pc.trace = true;
+      pc.learning = learning;
+      pc.backtrack_limit = a.count("--backtracks", 1000);
+      const auto r = podem.generate(f, pc);
+      Json& j = s.result();
+      j["fault"] = t;
+      j["outcome"] = std::string(to_string(r.outcome));
+      j["decisions"] = r.decisions;
+      j["backtracks"] = r.backtracks;
+      j["trace"] = names(r.trace);
+      for (const auto& line : r.trace) s.print("%s\n", line.c_str());
+      s.print("%zu decisions, %zu backtracks\n", r.decisions, r.backtracks);
+      return 0;
+    }
+  throw std::runtime_error("no fault named '" + t + "' (use the form 'net SA0' or 'net -> gate.inK SA1')");
 }
 
 namespace {
 
 int cmd_atpg(Session& s, const Args& a) {
+  if (a.pos.empty()) return run_on_loaded(s, a, "atpg");
   const Loaded loaded = load_with_cells(s, a.pos[0]);
   const Netlist& nl = loaded.nl;
-  if (const auto t = a.text("--trace"); !t.empty()) {
-    // Trace PODEM on one fault, named as `describe` prints it, e.g. "n12 SA0".
-    const auto fl = build_fault_list(nl, false);
-    for (const auto& f : fl.faults)
-      if (describe(nl, f) == t) {
-        const bool learning = !a.has("--plain");
-        Podem podem(nl, learning);
-        PodemConfig pc;
-        pc.trace = true;
-        pc.learning = learning;
-        pc.backtrack_limit = a.count("--backtracks", 1000);
-        const auto r = podem.generate(f, pc);
-        Json& j = s.result();
-        j["fault"] = t;
-        j["outcome"] = std::string(to_string(r.outcome));
-        j["decisions"] = r.decisions;
-        j["backtracks"] = r.backtracks;
-        j["trace"] = names(r.trace);
-        for (const auto& line : r.trace) s.print("%s\n", line.c_str());
-        s.print("%zu decisions, %zu backtracks\n", r.decisions, r.backtracks);
-        return 0;
-      }
-    throw std::runtime_error("no fault named '" + t + "' (use the form 'net SA0' or 'net -> gate.inK SA1')");
-  }
+  if (const auto t = a.text("--trace"); !t.empty()) return trace_fault(s, nl, t, a);
   AtpgRequest req;
   req.cfg = atpg_config(a);
   req.patterns_file = a.text("-o");
@@ -794,11 +811,11 @@ void add_builtin_commands() {
                     {{"--top", "N", "how many nets to list", "20", false, {}}},
                     {"rith testability s9234.bench --top 5"}, cmd_testability});
   register_command(
-      {"tpi", "<netlist>", "test point insertion (greedy, COP + fault sim)",
-       "With a .bench file (or no --lib) the points are added as basic gates. With Verilog and --lib they go on "
+      {"tpi", "[<netlist>]", "test point insertion (greedy, COP + fault sim)",
+       "With no netlist, works on the design loaded with 'load'. With a .bench file (or no --lib) the points are added as basic gates. With Verilog and --lib they go on "
        "real nets, are built from library cells, and mission mode is checked with the enable at 0; run 'rith scan' "
        "next to put the new flops on chains.",
-       "dft", 1, 1,
+       "dft", 0, 1,
        {{"--points", "K", "most test points to add", "16", false, {}},
         {"--patterns", "N", "random patterns the cost and the before/after check assume", "32768", false, {}},
         {"--seed", "S", "random seed", "1", false, {}},
@@ -811,11 +828,11 @@ void add_builtin_commands() {
        {"rith tpi s9234.bench --points 4 -o s9234_tp.bench",
         "rith tpi s9234.v --lib cells.lib --points 16 -o s9234_tp.v"},
        cmd_tpi});
-  register_command({"scan", "<netlist.v>", "insert mux-D scan chains, keep cell names",
-                    "Needs --lib. Checks that mission mode is unchanged (scan enable off) and that every chain "
+  register_command({"scan", "[<netlist.v>]", "insert mux-D scan chains, keep cell names",
+                    "Needs --lib. With no netlist, works on the design loaded with 'load'. Checks that mission mode is unchanged (scan enable off) and that every chain "
                     "shifts; exit code 1 if either fails.",
-                    "dft", 1, 1,
-                    concat({{"-o", "FILE", "the scan-inserted netlist (required)", "", false, {"--output"}}},
+                    "dft", 0, 1,
+                    concat({{"-o", "FILE", "the scan-inserted netlist (required with a file)", "", false, {"--output"}}},
                            concat(scan_insert_options(),
                                   {{"--def", "FILE", "DEF SCANCHAINS for place and route", "", false, {}},
                                    {"--stil", "FILE", "STIL protocol file (TestMAX / TetraMAX)", "", false, {}},
@@ -824,10 +841,10 @@ void add_builtin_commands() {
                                    {"--report", "FILE", "text report of every chain and cell", "", false, {}}})),
                     {"rith scan s9234.v --lib cells.lib -o s9234_scan.v --chains 4 --stil s9234.spf"}, cmd_scan});
   register_command(
-      {"atpg", "<netlist>", "stuck-at test generation (random + PODEM + SAT)",
-       "Full-scan view: every flop is a scan cell. With --stil the chains are traced from the scan enable and the "
+      {"atpg", "[<netlist>]", "stuck-at test generation (random + PODEM + SAT)",
+       "With no netlist, works on the design loaded with 'load'. Full-scan view: every flop is a scan cell. With --stil the chains are traced from the scan enable and the "
        "patterns are written as STIL, starting with a chain test.",
-       "dft", 1, 1,
+       "dft", 0, 1,
        concat(atpg_engine_options(),
               concat({{"-o", "FILE", "write the patterns in rith's own format", "", false, {"--output"}},
                       {"--stil", "FILE", "write STIL patterns through the scan chains", "", false, {}}},

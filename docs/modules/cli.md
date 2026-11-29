@@ -19,6 +19,7 @@ and, on request, writes them as JSON. It holds no DFT logic of its own.
 | `src/cli/script.cpp` | the script language (`rith -f`) and the interactive shell (`rith shell`) |
 | `src/cli/commands.cpp` | the built-in commands, and the shared tpi / scan / atpg pieces |
 | `src/cli/flow.cpp` | `rith run` and its step registry |
+| `src/cli/workspace.cpp` | the loaded design: `load`, `checkpoint`, `restore`, `faults`, `coverage`, `why`, `compare`, `save` |
 
 | Command | Does | Main library calls |
 |---|---|---|
@@ -131,7 +132,56 @@ runs the rest and returns the first failure.
 prompt while braces or quotes are open). A failed command does not end the shell;
 `exit` does. There is no line editing yet; `rlwrap rith shell` adds history and arrow
 keys. Each command still reads its files from disk: the shell does not keep a design in
-memory between commands yet.
+memory unless you `load` it (next section).
+
+## The loaded design: `load`, `checkpoint`, `compare`
+
+In the shell or a script, `load` reads a design once and keeps it in memory. After it,
+`tpi`, `scan` and `atpg` **without a file** work on that design, one after another, and
+write nothing until `save`. Options may also be written EDA style with one dash
+(`-points 8` is `--points 8`).
+
+```
+rith> load s5378.v --lib saed32.lib     # libraries stay for the session
+rith> checkpoint base
+rith> tpi -points 8
+rith> scan -chains 4
+rith> atpg
+rith> coverage                          # the last atpg, without running again
+rith> faults aborted                    # one fault class (--max N)
+rith> why "n437 SA0"                    # its status, SCOAP, and the PODEM trace
+rith> restore base                      # try another way on the same design
+rith> scan -chains 4 ; atpg
+rith> compare                           # one row per atpg run in this session
+rith> save out/s5378                    # netlist, SPF, DEF, Tessent, STIL, .pat, runs
+```
+
+`compare` on s9234 (tiny.lib cells), three ways from one `load`:
+
+```
+  #  state                                        points chains  coverage    +chain patterns aborted     time
+  1  s9234 > tpi 8 points > scan 4 chains              8      4    89.25%    95.21%      454       0    1.03s
+  2  s9234 > tpi 16 points > scan 4 chains            16      4    89.63%    95.70%      414       0    0.71s
+  3  s9234 > scan 4 chains                             0      4    88.59%    94.37%      468       0    1.54s
+```
+
+| Command | Does |
+|---|---|
+| `load <netlist>` | read the design (Verilog with `--lib` keeps the cells; `.bench` is basic gates); makes checkpoint `loaded` |
+| `status` | the steps done so far, test points, chains, last coverage, checkpoints |
+| `checkpoint [NAME]` / `restore NAME` | remember the design (with its chains and ATPG results) / go back to it |
+| `tpi`, `scan`, `atpg` (no file) | the step on the loaded design, same options as the file commands |
+| `faults [detected\|redundant\|aborted]` | counts, or one class of the last atpg |
+| `coverage` | the last atpg's coverage, with the chain test |
+| `why "FAULT"` | why a fault is hard: last status, SCOAP of its net, PODEM trace |
+| `compare` | every atpg run in this session, side by side |
+| `save [DIR]` | write the design and its results |
+
+These are rith's own commands rather than copies of another tool's: the point of
+`checkpoint`, `compare` and `why` is trying methods and understanding results, which is
+what a research flow needs. The state is a `FlowState`, the same object `rith run`
+uses, so flow steps added with `register_flow_step` (and later Python bindings) see the
+same loaded design.
 
 ## `rith run`: the whole flow
 

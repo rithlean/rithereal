@@ -47,10 +47,10 @@ as redundant in capture; shifting the chains tests them.
 | Block | Contents |
 |---|---|
 | `Signals` | every input (`In`) and output (`Out`); scan-in and scan-out ports marked |
-| `SignalGroups` | `_pi` (inputs but clocks), `_po` (outputs), `_clk`, `_si`, `_so` |
+| `SignalGroups` | `_pi` (every input, clocks included, as TetraMAX writes it), `_po` (outputs), `_clk`, `_si`, `_so` |
 | `ScanStructures` | one `ScanChain` per traced chain: length, ports, `ScanInversion`, cells in shift order (`!` where the data inverts), master clock |
-| `Timing` | one 100 ns cycle: inputs at 0 ns, outputs strobed at 40 ns, clock pulse 45 to 55 ns |
-| `Procedures` | `load_unload`: scan enable on, `Shift` with a clock pulse per bit; `capture`: force `_pi` with clocks at 0, measure `_po`, then pulse the clocks |
+| `Timing` | one 100 ns cycle: inputs at 0 ns (`0 1 Z N`), outputs strobed at 40 ns (`L H T X`), clock pulse 45 to 55 ns |
+| `Procedures` | `load_unload`: scan enable on, `Shift` with a clock pulse per bit; `capture_<clock>` (`multiclock_capture` with several clocks): force `_pi` with clocks at 0, measure `_po`, then pulse the clocks; `capture`: the same without the pulse |
 | `MacroDefs` | `test_setup`: clocks 0, scan enable off, held inputs |
 | `Pattern` | the chain test (two flush loads), then per pattern: `load_unload` (previous pattern's expected scan-out, this pattern's scan-in), then `capture` (inputs, expected outputs); a last `load_unload` unloads the final pattern |
 
@@ -117,9 +117,19 @@ fail. The interpreter found one real bug while this was written: a waveform stay
 until it is changed, so the clock left at `P` by the last shift pulsed again in the
 first capture cycle.
 
-An outside check is the next step: load the file into TestMAX (`set_patterns
--external patterns.stil`, `run_simulation`) or Tessent, which simulate it with their
-own models and report any expected value they disagree with.
+### Compared with TetraMAX
+
+On the Design Compiler scan netlist of s5378 (160 cells, one chain), the STIL that
+TetraMAX X-2025.06 wrote for its own patterns and rith's agree on the chain: the same
+160 cells in the same order, the same inversions (TetraMAX marks the QN-stitched cells
+with `!`; the cumulative parity matches cell by cell), and the same expected scan-out
+for the `0011` flush. The procedure names, the clocks inside `_pi` and the waveform
+characters follow TetraMAX's file. TetraMAX also needs `Z` and `N` defined on every
+input and `T` on every output even when no pattern uses them.
+
+The next outside check: load rith's file into TestMAX (`set_patterns -external
+patterns.stil`, `run_simulation`) or Tessent, which simulate it with their own models
+and report any expected value they disagree with.
 
 ## Known limits
 

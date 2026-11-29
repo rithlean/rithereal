@@ -86,12 +86,10 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
   std::vector<std::size_t> pi_index;  // positions in nl.inputs() of the "_pi" signals
   for (std::size_t i = 0; i < pis; ++i) {
     const GateId g = nl.inputs()[i];
-    if (clock_set.count(g)) {
-      clk_names.push_back(nl.gate(g).name);
-    } else {
-      pi_names.push_back(nl.gate(g).name);
-      pi_index.push_back(i);
-    }
+    // Clocks are in "_pi" too (forced to 0 in capture), as TetraMAX writes them.
+    if (clock_set.count(g)) clk_names.push_back(nl.gate(g).name);
+    pi_names.push_back(nl.gate(g).name);
+    pi_index.push_back(i);
   }
   for (const auto& [name, d] : nl.outputs()) po_names.push_back(name);
   std::set<std::string> si_set, so_set;
@@ -157,18 +155,27 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
 
   const std::string clk0(clk_names.size(), '0'), clkP(clk_names.size(), 'P'), poX(po_names.size(), 'X');
   const std::string se_on = std::to_string(1 - se_off);
+  // Procedure names follow TetraMAX: "capture_<clock>" with one clock,
+  // "multiclock_capture" with several, and "capture" without a pulse.
+  const std::string capture_name =
+      clk_names.empty() ? "capture" : clk_names.size() == 1 ? "capture_" + clk_names[0] : "multiclock_capture";
   out << "Procedures {\n";
-  out << "  \"capture\" {\n    W \"_default_WFT_\";\n";
-  // Clocks are set to 0 here: a waveform stays until it is changed, and the
-  // last shift cycle left them at P.
-  out << "    V { \"_pi\" = " << std::string(pi_names.size(), '#') << "; \"_po\" = " << std::string(po_names.size(), '#')
-      << ";" << (clk_names.empty() ? "" : " \"_clk\" = " + clk0 + ";") << " }\n";
-  if (!clk_names.empty()) out << "    V { \"_po\" = " << poX << "; \"_clk\" = " << clkP << "; }\n";
-  out << "  }\n";
+  auto capture_proc = [&](const std::string& name, bool pulse) {
+    out << "  " << q(name) << " {\n    W \"_default_WFT_\";\n";
+    out << "    C { \"_po\" = " << poX << "; }\n";
+    // The clocks are in "_pi", so this also returns them to 0: a waveform stays
+    // until it is changed, and the last shift cycle left them at P.
+    out << "    \"forcePI_measurePO\": V { \"_pi\" = " << std::string(pi_names.size(), '#') << "; \"_po\" = "
+        << std::string(po_names.size(), '#') << "; }\n";
+    if (pulse) out << "    C { \"_po\" = " << poX << "; }\n    \"pulse\": V { \"_clk\" = " << clkP << "; }\n";
+    out << "  }\n";
+  };
+  if (!clk_names.empty()) capture_proc(capture_name, true);
+  capture_proc("capture", false);
   if (!tr.chains.empty()) {
     out << "  \"load_unload\" {\n    W \"_default_WFT_\";\n";
-    out << "    C { " << (clk_names.empty() ? "" : "\"_clk\" = " + clk0 + "; ") << "\"_po\" = " << poX << "; }\n";
-    out << "    V { " << q(cfg.se_port) << " = " << se_on << "; }\n";
+    out << "    C { " << (clk_names.empty() ? "" : "\"_clk\" = " + clk0 + "; ") << q(cfg.se_port) << " = " << se_on
+        << "; \"_po\" = " << poX << "; }\n";
     out << "    Shift { V { \"_si\" = " << std::string(si_names.size(), '#') << "; \"_so\" = "
         << std::string(so_names.size(), '#') << ";" << (clk_names.empty() ? "" : " \"_clk\" = " + clkP + ";")
         << " } }\n  }\n";
@@ -209,7 +216,7 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
       out << " " << q(c.si_port) << " = " << s << ";";
     }
     out << " }\n";
-    sum.tester_cycles += longest + 1;
+    sum.tester_cycles += longest;
   };
   out << "Pattern \"_pattern_\" {\n  W \"_default_WFT_\";\n";
   out << "  \"precondition all Signals\": C { \"_pi\" = " << std::string(pi_names.size(), '0') << "; \"_po\" = " << poX
@@ -227,7 +234,7 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
       for (std::size_t t = 0; t < longest; ++t) s[t] = flush_bit(j, t);
       for (const auto& c : tr.chains) out << " " << q(c.si_port) << " = " << s << ";";
       out << " }\n";
-      sum.tester_cycles += longest + 1;
+      sum.tester_cycles += longest;
       for (std::size_t i = 0; i < tr.chains.size(); ++i) {
         const auto& c = tr.chains[i];
         const std::size_t n = c.cells.size();
@@ -264,7 +271,7 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
     std::string piv, pov;
     for (std::size_t i : pi_index) piv += static_cast<char>('0' + (pi[i] & 1));
     for (const auto& [name, d] : nl.outputs()) pov += (val[d] & 1) ? 'H' : 'L';
-    out << "  Call \"capture\" { \"_pi\" = " << piv << "; \"_po\" = " << pov << "; }\n";
+    out << "  Call " << q(capture_name) << " { \"_pi\" = " << piv << "; \"_po\" = " << pov << "; }\n";
     sum.tester_cycles += clk_names.empty() ? 1 : 2;
     for (std::size_t i = 0; i < tr.chains.size(); ++i) {
       const auto& c = tr.chains[i];

@@ -227,6 +227,21 @@ void summary(Session& s, const FlowState& st) {
   }
 }
 
+// --tie names must be inputs of the netlist, or ports the flow adds itself
+// (test point enable, scan enable), so a typo fails before any step runs.
+void check_ties(const Args& a, const Netlist& nl) {
+  std::vector<std::string> inputs;
+  for (const GateId g : nl.inputs()) inputs.push_back(nl.gate(g).name);
+  inputs.push_back(a.text("--enable", "tp_en"));
+  inputs.push_back(a.text("--se", "test_se"));
+  for (const auto& [name, value] : a.ties()) {
+    if (std::find(inputs.begin(), inputs.end(), name) != inputs.end()) continue;
+    const auto near = suggest(name, inputs);
+    throw UsageError("--tie " + name + ": " + nl.name + " has no input named '" + name + "'" +
+                     (near.empty() ? "" : " (did you mean " + near + "?)"));
+  }
+}
+
 }  // namespace
 
 int cmd_run(Session& s, const Args& a) {
@@ -257,10 +272,12 @@ int cmd_run(Session& s, const Args& a) {
     st.design = read_verilog_design_file(st.input);
     const auto el = elaborate(st.design, s.library(), st.input);
     for (const auto& w : el.netlist.warnings) s.warn(st.input + ": " + w);
+    check_ties(a, el.netlist);
   } else {
     st.netlist = load_netlist(s, st.input);
     if (is_verilog(st.input))
       s.warn("no --lib given: reading " + st.input + " as plain gates; scan insertion and STIL are skipped");
+    check_ties(a, st.netlist);
   }
 
   std::string list;
@@ -277,10 +294,20 @@ int cmd_run(Session& s, const Args& a) {
   for (const auto* f : chosen) {
     s.print("\n== %s ==\n", f->name.c_str());
     st.steps[f->name] = Json::object();
-    f->run(s, st);
+    try {
+      f->run(s, st);
+    } catch (const UsageError&) {
+      throw;
+    } catch (const std::exception& e) {
+      // Keep what the earlier steps did: report the error and still write the report.
+      s.err() << "error: " << e.what() << "\n";
+      st.steps[f->name]["error"] = e.what();
+      r["error"] = e.what();
+      st.failed = true;
+    }
     if (st.failed) {
       failed_at = f->name;
-      s.print("\nstopped: the %s step failed a check; later steps did not run\n", f->name.c_str());
+      s.print("\nstopped: the %s step failed; later steps did not run\n", f->name.c_str());
       break;
     }
   }

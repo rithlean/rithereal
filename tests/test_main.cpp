@@ -1944,6 +1944,9 @@ TEST(cli_run_on_a_bench_netlist) {
   CHECK(std::filesystem::exists(dir / "s27.pat") && !std::filesystem::exists(dir / "s27.stil"));
   const auto j = rith::cli::Json::parse(slurp(dir / "s27_report.json"));
   CHECK(j.find("steps")->find("scan")->find("skipped"));
+  // A --tie on a pin the design does not have fails before any step runs.
+  const auto tie = cli({"run", kData + "/s27.bench", "--tie", "RSTB=1", "-o", dir.string()});
+  CHECK(tie.code == 2 && has(tie.err, "has no input named 'RSTB'") && !has(tie.out, "== tpi =="));
   auto bad = cli({"run", kData + "/s27.bench", "--steps", "tpi,magic", "-o", dir.string()});
   CHECK(bad.code == 2 && has(bad.err, "unknown flow step 'magic'"));
   // A new step plugs in by name, gets its options in `run`, and sees the flow state.

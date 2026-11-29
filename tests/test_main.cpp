@@ -1603,7 +1603,7 @@ void check_stil_round_trip(const rith::Netlist& nl, const rith::TraceResult& tr,
             << credited << "\n";
   // The check can fail: flip one expected value.
   std::string bad = os.str();
-  const auto at = bad.find("\"_po\" = ", bad.find("Call \"capture\""));
+  const auto at = bad.find("\"_po\" = ", bad.find("Call \"capture_"));
   const auto pos = bad.find_first_of("LH", at + 8);
   bad[pos] = bad[pos] == 'L' ? 'H' : 'L';
   CHECK(run_stil(nl, bad, 7).mismatches == 1);
@@ -1656,6 +1656,12 @@ TEST(stil_patterns_run_on_the_netlist) {
     std::ostringstream os;
     rith::write_stil_patterns(os, nl, tr, {}, sc);
     CHECK(os.str().find("ScanInversion 1;") != std::string::npos);  // chain 2
+    // TetraMAX refuses a protocol without Z and N on inputs (V4 errors).
+    CHECK(os.str().find("\"_pi\" { 01ZN { '0ns' D/U/Z/N; } }") != std::string::npos);
+    CHECK(os.str().find("\"_po\" { LHTX { '0ns' X; '40ns' L/H/T/X; } }") != std::string::npos);
+    // TetraMAX's procedure names and clock handling.
+    CHECK(os.str().find("\"capture_clk\" {") != std::string::npos);
+    CHECK(os.str().find("\"_pi\" = '\"clk\" + ") != std::string::npos);
   }
   {
     // A library netlist through rith's own scan insertion, two chains.

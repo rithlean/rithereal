@@ -1974,9 +1974,54 @@ TEST(cli_shell_keeps_going_and_reads_multi_line_commands) {
   const int code = s.run_shell(in, false);
   CHECK(code == 3);
   CHECK(has(out.str(), "k=1\nk=2\n") && has(out.str(), "usage: rith stats") && !has(out.str(), "unreached"));
-  CHECK(has(err.str(), "'stats' failed"));
+  CHECK(has(err.str(), "error:"));
   CHECK(s.history.size() == 2);
   std::istringstream open("puts {x\n");
   rith::cli::Session t(out, err);
   CHECK(t.run_shell(open, false) == 2);
+}
+
+TEST(cli_session_loaded_design) {
+  const auto dir = fresh_dir("session");
+  std::ostringstream out, err;
+  rith::cli::Session s(out, err);
+  // Without a loaded design, tpi / scan / atpg need a file, and session commands say what to do.
+  CHECK(s.run_command({"atpg"}) == 2 && has(err.str(), "or a design loaded with 'load'"));
+  CHECK(s.run_command({"coverage"}) == 2 && has(err.str(), "no design loaded"));
+  const std::string script = "load " + kData + "/dc_style.v --lib " + kData + "/tiny.lib\n" +
+                             "checkpoint base\n"
+                             "scan -chains 2 -q\n"        // EDA-style single-dash options work too
+                             "atpg --tie rst_n=1 -q\n"
+                             "coverage\n"
+                             "faults redundant\n"
+                             "restore base\n"
+                             "scan --chains 1 -q\n"
+                             "atpg --tie rst_n=1 -q\n"
+                             "compare\n"
+                             "restore base\n"
+                             "scan --chains 2 -q\n"
+                             "atpg --tie rst_n=1 -q\n"
+                             "save " + dir.string() + "\n";
+  const int code = s.run_script_text(script, "session.tcl");
+  CHECK(code == 0);
+  if (code) std::cerr << err.str();
+  CHECK(has(out.str(), "with the chain test") && has(out.str(), "dc_style > scan 1 chains"));
+  CHECK(s.runs.size() == 3);
+  CHECK(s.runs[0].find("chains")->as_int() == 2 && s.runs[1].find("chains")->as_int() == 1);
+  CHECK(s.runs[0].find("coverage_pct")->as_number() == s.runs[2].find("coverage_pct")->as_number());  // same state
+  // The saved STIL runs on the saved netlist.
+  const auto lib = tiny_lib();
+  const auto el = rith::elaborate(rith::read_verilog_design_file((dir / "dc_style.v").string()), &lib);
+  const auto run = run_stil(el.netlist, slurp(dir / "dc_style.stil"), 5);
+  CHECK(run.mismatches == 0 && run.compares > 0);
+  CHECK(std::filesystem::exists(dir / "dc_style_scan.spf") && std::filesystem::exists(dir / "dc_style_runs.json"));
+  // A file option on the loaded design points to save; a wrong checkpoint name is refused.
+  std::ostringstream o2, e2;
+  rith::cli::Session t(o2, e2);
+  CHECK(t.run_script_text("load " + kData + "/s27.bench\natpg -o x.pat\n", "x.tcl") == 2);
+  CHECK(has(e2.str(), "use 'save DIR'"));
+  CHECK(t.run_script_text("restore nope\n", "y.tcl") == 2);
+  // why: status, SCOAP and the PODEM trace of one fault.
+  CHECK(t.run_script_text("atpg -q\nwhy \"G17 SA0\"\n", "z.tcl") == 0);
+  CHECK(has(o2.str(), "fault         G17 SA0 (last atpg: detected)") && has(o2.str(), "decisions"));
 }

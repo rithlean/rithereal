@@ -129,6 +129,27 @@ void register_command(CommandSpec cmd);
 const std::vector<CommandSpec>& commands();
 const CommandSpec* find_command(const std::string& name);
 
+// ---- the design being worked on: `rith run`, and the shell's loaded design ----
+struct AtpgState;  // the last ATPG run (internal)
+struct FlowState {
+  const Args* args = nullptr;
+  std::string input;      // netlist given on the command line
+  std::string out_dir;    // every file goes here
+  std::string base;       // file name stem for outputs
+  bool design_mode = false;  // Verilog with a library: real cells, scan insertion, STIL
+  Design design;          // design mode: the netlist as it is edited
+  Netlist netlist;        // netlist mode: the current netlist (full-scan view)
+  std::optional<ScanResult> scan;  // set by the scan step
+  std::string tp_enable;  // set by the tpi step when points were inserted
+  Json steps = Json::object();     // per-step results for the report
+  bool failed = false;    // a check failed; later steps do not run
+  bool write_files = true;  // false in a session: files are written by `save`
+  std::size_t tp_points = 0;           // test points inserted so far
+  std::vector<std::string> history;    // what was done to it, e.g. "tpi 8 points"
+  std::shared_ptr<AtpgState> atpg;     // set by the atpg step
+  std::string path(const std::string& suffix) const;  // out_dir/base + suffix
+};
+
 // ---- a session: output, libraries, the current report ----
 class Session {
  public:
@@ -170,6 +191,12 @@ class Session {
   bool quiet = false;
   bool exit_requested = false;              // set by the `exit` command
 
+  // The design loaded with `load` (shell and scripts), its named checkpoints,
+  // and every ATPG run on it, for `compare`.
+  std::unique_ptr<FlowState> work;
+  std::map<std::string, FlowState> checkpoints;
+  std::vector<Json> runs;
+
  private:
   const Library& load_library(const std::string& path);
   std::ostream& out_;
@@ -184,21 +211,6 @@ class Session {
 };
 
 // ---- `rith run`: an ordered list of named steps ----
-struct FlowState {
-  const Args* args = nullptr;
-  std::string input;      // netlist given on the command line
-  std::string out_dir;    // every file goes here
-  std::string base;       // file name stem for outputs
-  bool design_mode = false;  // Verilog with a library: real cells, scan insertion, STIL
-  Design design;          // design mode: the netlist as it is edited
-  Netlist netlist;        // netlist mode: the current netlist (full-scan view)
-  std::optional<ScanResult> scan;  // set by the scan step
-  std::string tp_enable;  // set by the tpi step when points were inserted
-  Json steps = Json::object();     // per-step results for the report
-  bool failed = false;    // a check failed; later steps do not run
-  std::string path(const std::string& suffix) const;  // out_dir/base + suffix
-};
-
 struct FlowStep {
   std::string name;
   std::string summary;

@@ -45,6 +45,11 @@ build/rith -f flow.tcl --var design=s9234       # a script of rith commands (Tcl
 build/rith shell                                # the same commands, interactively
 ```
 
+In the shell or a script, `load design.v --lib cells.lib` keeps a design in memory:
+`tpi`, `scan` and `atpg` without a file then work on it, `checkpoint`/`restore` try it
+several ways, `compare` puts the ATPG runs side by side, `why "net SA0"` explains a
+fault, and `save DIR` writes the results.
+
 `run` writes every file (netlists, SPF, DEF, Tessent files, STIL, a JSON report) into
 one folder. Scripts support `set`, `$vars`, `foreach`, `source` and every rith command;
 see [the command page](docs/modules/cli.md).

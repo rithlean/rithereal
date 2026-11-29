@@ -59,6 +59,8 @@ std::vector<std::string> split_commas(const std::string& s) {
   return v;
 }
 
+}  // namespace
+
 // ---- tpi step ----
 void step_tpi(Session& s, FlowState& st) {
   const Args& a = *st.args;
@@ -72,7 +74,7 @@ void step_tpi(Session& s, FlowState& st) {
   }
   if (a.has("--observe-only") && a.has("--control-only"))
     throw UsageError("--observe-only and --control-only cannot be used together");
-  cfg.patterns = a.count("--tp-patterns", 32768);
+  cfg.patterns = a.has("--tp-patterns") ? a.count("--tp-patterns", 32768) : a.count("--patterns", 32768);
   cfg.observe = !a.has("--control-only");
   cfg.control = !a.has("--observe-only");
   cfg.seed = a.count("--seed", 1);
@@ -91,10 +93,15 @@ void step_tpi(Session& s, FlowState& st) {
     }
     const std::string out = st.path("_tp.v");
     const bool ok = tpi_insert_design(s, st.design, nl, r, enable, a.text("--clock"), before, out, j);
-    write_verilog_design_file(out, st.design);
-    s.wrote(out);
-    j["netlist"] = out;
+    if (st.write_files) {
+      write_verilog_design_file(out, st.design);
+      s.wrote(out);
+      j["netlist"] = out;
+    }
     st.tp_enable = enable;
+    st.tp_points += r.points.size();
+    st.history.push_back("tpi " + std::to_string(r.points.size()) + " points");
+    st.atpg.reset();  // the design changed
     if (!ok) st.failed = true;
     return;
   }
@@ -104,11 +111,16 @@ void step_tpi(Session& s, FlowState& st) {
     return;
   }
   st.netlist = apply_test_points(st.netlist, r.points, enable);
-  const std::string out = st.path(is_verilog(st.input) ? "_tp.v" : "_tp.bench");
-  write_netlist_file(out, st.netlist);
-  s.wrote(out);
-  j["netlist"] = out;
+  if (st.write_files) {
+    const std::string out = st.path(is_verilog(st.input) ? "_tp.v" : "_tp.bench");
+    write_netlist_file(out, st.netlist);
+    s.wrote(out);
+    j["netlist"] = out;
+  }
   st.tp_enable = enable;
+  st.tp_points += r.points.size();
+  st.history.push_back("tpi " + std::to_string(r.points.size()) + " points");
+  st.atpg.reset();
 }
 
 // ---- scan step ----
@@ -130,11 +142,15 @@ void step_scan(Session& s, FlowState& st) {
   const auto before = elaborate(st.design, s.library(), st.input);
   const std::string out = st.path("_scan.v");
   auto run = scan_design(s, st.design, cfg, !a.has("--no-verify"), before, out, j);
-  write_verilog_design_file(out, st.design);
-  s.wrote(out);
-  j["netlist"] = out;
-  write_scan_files(s, st.design, run.r,
-                   {st.path("_scan.def"), st.path("_scan.spf"), st.path("_tessent"), st.path("_scan.rpt")}, j);
+  if (st.write_files) {
+    write_verilog_design_file(out, st.design);
+    s.wrote(out);
+    j["netlist"] = out;
+    write_scan_files(s, st.design, run.r,
+                     {st.path("_scan.def"), st.path("_scan.spf"), st.path("_tessent"), st.path("_scan.rpt")}, j);
+  }
+  st.history.push_back("scan " + std::to_string(run.r.chains.size()) + " chains");
+  st.atpg.reset();
   st.scan = std::move(run.r);
   if (!run.ok) st.failed = true;
 }
@@ -159,7 +175,7 @@ void step_atpg(Session& s, FlowState& st) {
   cfg.hold = a.ties();
   req.show_aborted = a.count("--show-aborted", 0);
   req.show_chain_left = a.has("--show-chain-left");
-  req.patterns_file = st.path(".pat");
+  if (st.write_files) req.patterns_file = st.path(".pat");
   req.chains.tie = cfg.hold;
   req.chains.polarity = a.text("--se-active", "auto");
   req.chains.se = st.scan ? st.scan->se_port : a.text("--se");
@@ -179,13 +195,25 @@ void step_atpg(Session& s, FlowState& st) {
       why_not = e.what();
     }
   }
-  if (why_not.empty()) req.stil_file = st.path(".stil");
-  else if (!l.nl.flops().empty()) s.warn("no STIL patterns: " + why_not);
+  if (why_not.empty()) {
+    if (st.write_files) req.stil_file = st.path(".stil");
+    else req.through_chains = true;
+  } else if (!l.nl.flops().empty()) {
+    s.warn((st.write_files ? "no STIL patterns: " : "testing in the full-scan view, not through chains: ") + why_not);
+  }
 
-  const auto run = atpg_run(s, l, req, j);
+  auto state = std::make_shared<AtpgState>();
+  state->run = atpg_run(s, l, req, j);
   if (!why_not.empty()) j["stil_skipped"] = why_not;
-  if (!run.ok) st.failed = true;
+  if (!state->run.ok) st.failed = true;
+  state->tested = std::move(l);
+  std::string label = st.base;
+  for (const auto& h : st.history) label += " > " + h;
+  state->label = label;
+  st.atpg = std::move(state);
 }
+
+namespace {
 
 // ---- the run command ----
 std::string pct(const Json* v) {

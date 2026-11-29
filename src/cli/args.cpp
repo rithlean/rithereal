@@ -14,6 +14,7 @@ namespace rith::cli {
 namespace detail {
 void add_builtin_commands();  // commands.cpp
 void add_flow_command();      // flow.cpp
+void add_workspace_commands();  // workspace.cpp
 }  // namespace detail
 
 std::string version() { return RITH_VERSION; }
@@ -104,6 +105,7 @@ Args parse_args(const CommandSpec& cmd, const std::vector<std::string>& tokens) 
       has_inline = true;
     }
     const OptionSpec* s = lookup(specs, name);
+    if (!s && name.size() > 2 && name[1] != '-') s = lookup(specs, "-" + name);  // EDA style: -points
     if (!s) {
       std::vector<std::string> names;
       for (const auto* o : specs) names.push_back(o->name);
@@ -234,7 +236,8 @@ std::string main_help() {
     << "  rith help <command>                     every option of one command\n"
     << "  rith --version\n";
   const std::vector<std::pair<std::string, std::string>> groups = {
-      {"inspect", "look at a netlist"}, {"dft", "DFT steps"}, {"flow", "whole flow"}};
+      {"inspect", "look at a netlist"}, {"dft", "DFT steps"}, {"flow", "whole flow"},
+      {"session", "loaded design (rith shell and scripts; tpi, scan, atpg without a file use it)"}};
   for (const auto& [g, title] : groups) {
     bool any = false;
     for (const auto& c : commands()) {
@@ -249,7 +252,7 @@ std::string main_help() {
   }
   bool other = false;
   for (const auto& c : commands())
-    if (c.group != "inspect" && c.group != "dft" && c.group != "flow") {
+    if (c.group != "inspect" && c.group != "dft" && c.group != "flow" && c.group != "session") {
       if (!other) o << "\nother:\n";
       other = true;
       o << "  " << c.name << " " << c.args << "  " << c.summary << "\n";
@@ -278,6 +281,7 @@ std::vector<CommandSpec>& command_registry() {
     init = true;
     detail::add_builtin_commands();
     detail::add_flow_command();
+    detail::add_workspace_commands();
   }
   return r;
 }

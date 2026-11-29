@@ -52,7 +52,8 @@ add_library(rith_cli
   src/cli/session.cpp
   src/cli/script.cpp
   src/cli/commands.cpp
-  src/cli/flow.cpp)
+  src/cli/flow.cpp
+  src/cli/workspace.cpp)
 target_link_libraries(rith_cli PUBLIC rith_core)
 target_compile_definitions(rith_cli PRIVATE RITH_VERSION="${PROJECT_VERSION}")
 if(MSVC)

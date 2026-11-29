@@ -12,6 +12,7 @@
 #include "rith/chains.hpp"
 #include "rith/cli.hpp"
 #include "rith/design.hpp"
+#include "rith/stil.hpp"
 #include "rith/tpi.hpp"
 
 namespace rith::cli::detail {
@@ -75,14 +76,43 @@ struct AtpgRequest {
   std::string patterns_file;   // rith's own pattern format; empty = none
   std::string stil_file;       // STIL patterns; empty = none
   ChainSearch chains;          // for STIL
+  bool through_chains = false; // test through the scan chains (scan enable off, chain test) without a STIL file
   std::size_t show_aborted = 0;
   bool show_chain_left = false;
 };
 struct AtpgRun {
   AtpgResult r;
   bool ok = true;
+  bool chains = false;          // tested through traced scan chains
+  TraceResult trace;            // the chains, when `chains`
+  StilConfig stil;              // how to write the STIL, when `chains`
+  double coverage_with_chain_test = 0;  // percent, when `chains`
 };
 AtpgRun atpg_run(Session& s, const Loaded& l, const AtpgRequest& req, Json& out);
+
+}  // namespace rith::cli::detail
+
+namespace rith::cli {
+// The last ATPG run on a FlowState: the netlist it ran on and its result.
+struct AtpgState {
+  detail::Loaded tested;
+  detail::AtpgRun run;
+  std::string label;  // the design's history when it ran
+};
+}  // namespace rith::cli
+
+namespace rith::cli::detail {
+
+// The flow steps (also run by tpi / scan / atpg on a loaded design).
+void step_tpi(Session& s, FlowState& st);
+void step_scan(Session& s, FlowState& st);
+void step_atpg(Session& s, FlowState& st);
+
+// tpi / scan / atpg with no file: the step on the design loaded with `load`.
+int run_on_loaded(Session& s, const Args& a, const std::string& step);
+
+// PODEM on one fault, every step printed (atpg --trace, why).
+int trace_fault(Session& s, const Netlist& nl, const std::string& fault, const Args& a);
 
 // Option lists shared by the standalone commands and `rith run`.
 std::vector<OptionSpec> atpg_engine_options();

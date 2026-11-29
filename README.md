@@ -33,6 +33,22 @@ build/rith faultsim    tests/data/s27.bench --patterns 10000      # random-patte
 build/rith testability tests/data/c17.bench --top 10              # hardest nets (SCOAP and COP)
 ```
 
+`rith --help` lists the commands and `rith help <command>` every option with its
+default. Options go anywhere on the line (`--lib` too), unknown options are errors with a
+suggestion, and `--json FILE` writes a machine-readable report of any command.
+
+### Whole flow, scripts and the shell
+
+```sh
+build/rith run tests/data/dc_style.v --lib tests/data/tiny.lib --tie rst_n=1 -o out/   # tpi, scan, atpg + STIL
+build/rith -f flow.tcl --var design=s9234       # a script of rith commands (Tcl-style syntax)
+build/rith shell                                # the same commands, interactively
+```
+
+`run` writes every file (netlists, SPF, DEF, Tessent files, STIL, a JSON report) into
+one folder. Scripts support `set`, `$vars`, `foreach`, `source` and every rith command;
+see [the command page](docs/modules/cli.md).
+
 `equiv` is a random-simulation check in the full-scan view (flops cut, matched by
 name). It finds most real differences fast but is not a formal proof. To compare mission
 mode of two scanned netlists, or a scanned and an unscanned one, hold the scan enables off

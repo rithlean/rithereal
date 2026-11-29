@@ -45,13 +45,32 @@ else()
   endif()
 endif()
 
+# The command line as a library (commands, scripts, `rith run`), so tests can drive it.
+add_library(rith_cli
+  src/cli/args.cpp
+  src/cli/json.cpp
+  src/cli/session.cpp
+  src/cli/script.cpp
+  src/cli/commands.cpp
+  src/cli/flow.cpp)
+target_link_libraries(rith_cli PUBLIC rith_core)
+target_compile_definitions(rith_cli PRIVATE RITH_VERSION="${PROJECT_VERSION}")
+if(MSVC)
+  target_compile_options(rith_cli PRIVATE /W4)
+else()
+  target_compile_options(rith_cli PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+  if(RITH_WERROR)
+    target_compile_options(rith_cli PRIVATE -Werror)
+  endif()
+endif()
+
 add_executable(rith tools/rith_main.cpp)
-target_link_libraries(rith PRIVATE rith_core)
+target_link_libraries(rith PRIVATE rith_cli)
 
 include(CTest)
 if(BUILD_TESTING)
   add_executable(rith_tests tests/test_main.cpp)
-  target_link_libraries(rith_tests PRIVATE rith_core)
+  target_link_libraries(rith_tests PRIVATE rith_cli)
   target_compile_definitions(rith_tests PRIVATE RITH_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   add_test(NAME rith_tests COMMAND rith_tests)
 endif()

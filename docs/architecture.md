@@ -16,7 +16,7 @@ The code is in layers. Each layer only uses the layers below it.
 ```mermaid
 flowchart TB
   subgraph APP["Programs"]
-    CLI["rith command<br/>tools/rith_main.cpp"]
+    CLI["rith command<br/>src/cli/ (rith_cli)"]
     TESTS["rith_tests<br/>tests/test_main.cpp"]
   end
 

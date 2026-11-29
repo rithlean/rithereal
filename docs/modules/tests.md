@@ -9,8 +9,9 @@ Files: `tests/test_main.cpp`, `tests/data/`, `CMakeLists.txt`, `.github/workflow
 ```mermaid
 flowchart LR
   SRC["src/*.cpp"] --> CORE["rith_core<br/>static library<br/>C++20 + threads"]
-  CORE --> RITH["rith<br/>tools/rith_main.cpp"]
-  CORE --> T["rith_tests<br/>tests/test_main.cpp"]
+  CORE --> CLI["rith_cli<br/>src/cli/*.cpp"]
+  CLI --> RITH["rith<br/>tools/rith_main.cpp"]
+  CLI --> T["rith_tests<br/>tests/test_main.cpp"]
   T --> CT["ctest: test 'rith_tests'"]
 ```
 

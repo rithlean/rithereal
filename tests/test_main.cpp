@@ -1653,6 +1653,9 @@ TEST(stil_patterns_run_on_the_netlist) {
     std::ostringstream os;
     rith::write_stil_patterns(os, nl, tr, {}, sc);
     CHECK(os.str().find("ScanInversion 1;") != std::string::npos);  // chain 2
+    // TetraMAX refuses a protocol without Z and N on inputs (V4 errors).
+    CHECK(os.str().find("\"_pi\" { 01ZN { '0ns' D/U/Z/N; } }") != std::string::npos);
+    CHECK(os.str().find("\"_po\" { LHTX { '0ns' X; '40ns' L/H/T/X; } }") != std::string::npos);
   }
   {
     // A library netlist through rith's own scan insertion, two chains.

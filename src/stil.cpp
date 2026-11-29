@@ -143,12 +143,14 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
     out << "}\n\n";
   }
   out << "Timing {\n  WaveformTable \"_default_WFT_\" {\n    Period '" << cfg.period << "';\n    Waveforms {\n";
-  out << "      \"_pi\" { 01 { '0ns' D/U; } }\n";
+  // TetraMAX/TestMAX want Z and N on every input and T on every output
+  // even when the patterns do not use them.
+  out << "      \"_pi\" { 01ZN { '0ns' D/U/Z/N; } }\n";
   if (!clk_names.empty()) {
-    out << "      \"_clk\" { 01 { '0ns' D/U; } }\n";
+    out << "      \"_clk\" { 01ZN { '0ns' D/U/Z/N; } }\n";
     out << "      \"_clk\" { P { '0ns' D; '45ns' U; '55ns' D; } }\n";
   }
-  out << "      \"_po\" { LHX { '0ns' X; '40ns' L/H/X; } }\n";
+  out << "      \"_po\" { LHTX { '0ns' X; '40ns' L/H/T/X; } }\n";
   out << "    }\n  }\n}\n\n";
   out << "PatternBurst \"_burst_\" { PatList { \"_pattern_\" { } } }\n";
   out << "PatternExec { PatternBurst \"_burst_\"; }\n\n";

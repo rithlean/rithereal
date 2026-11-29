@@ -11,10 +11,13 @@
 #include <vector>
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <random>
 
 #include "rith/atpg.hpp"
 #include "rith/chains.hpp"
+#include "rith/cli.hpp"
 #include "rith/eval.hpp"
 #include "rith/fault.hpp"
 #include "rith/design.hpp"
@@ -1687,4 +1690,284 @@ TEST(stil_patterns_run_on_the_netlist) {
     tr.off_chain.clear();
     CHECK_THROWS(rith::write_stil_patterns(os, el.netlist, tr, {}, sc), "falling");
   }
+}
+
+// ---- the command line (rith_cli) ----
+namespace {
+
+struct CliRun {
+  int code = 0;
+  std::string out, err;
+};
+CliRun cli(const std::vector<std::string>& args) {
+  std::ostringstream o, e;
+  CliRun r;
+  r.code = rith::cli::main(args, o, e);
+  r.out = o.str();
+  r.err = e.str();
+  return r;
+}
+bool has(const std::string& text, const std::string& needle) { return text.find(needle) != std::string::npos; }
+
+std::filesystem::path fresh_dir(const std::string& name) {
+  const auto d = std::filesystem::temp_directory_path() / ("rith_test_" + name);
+  std::filesystem::remove_all(d);
+  std::filesystem::create_directories(d);
+  return d;
+}
+std::string slurp(const std::filesystem::path& p) {
+  std::ifstream f(p);
+  std::ostringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+
+}  // namespace
+
+TEST(cli_options_go_anywhere) {
+  const std::string lib = kData + "/tiny.lib", v = kData + "/dc_style.v";
+  const auto before = cli({"--lib", lib, "stats", v});
+  const auto after = cli({"stats", v, "--lib", lib});
+  const auto eq = cli({"stats", "--lib=" + lib, v});
+  CHECK(before.code == 0 && after.code == 0 && eq.code == 0);
+  CHECK(before.out == after.out && before.out == eq.out);
+  CHECK(has(before.out, "design   counter_dc") && has(before.err, "warning:"));
+  // Old positional block count of equiv still works, and so does --blocks.
+  const auto e1 = cli({"equiv", kData + "/c17.bench", kData + "/c17.bench", "4"});
+  CHECK(e1.code == 0 && has(e1.out, "in 256 random patterns"));
+  const auto e2 = cli({"equiv", kData + "/c17.bench", kData + "/c17.bench", "--blocks", "4"});
+  CHECK(e2.out == e1.out);
+  // Given twice, the last value wins.
+  const auto t = cli({"testability", kData + "/c17.bench", "--top", "1", "--top", "2"});
+  CHECK(has(t.out, "2 hardest nets"));
+}
+
+TEST(cli_usage_errors_are_clear) {
+  const std::string c17 = kData + "/c17.bench";
+  auto r = cli({"tpi", c17, "--pionts", "3"});
+  CHECK(r.code == 2 && has(r.err, "unknown option '--pionts'") && has(r.err, "did you mean --points?"));
+  r = cli({"tpi", c17, "--points", "many"});
+  CHECK(r.code == 2 && has(r.err, "--points expects a whole number, got 'many'"));
+  r = cli({"tpi", c17, "--points"});
+  CHECK(r.code == 2 && has(r.err, "--points needs a value"));
+  r = cli({"atpgg", c17});
+  CHECK(r.code == 2 && has(r.err, "did you mean atpg?"));
+  r = cli({"stats"});
+  CHECK(r.code == 2 && has(r.err, "needs <netlist>"));
+  r = cli({"stats", c17, c17});
+  CHECK(r.code == 2 && has(r.err, "unexpected argument"));
+  r = cli({"atpg", c17, "--tie", "x"});
+  CHECK(r.code == 2 && has(r.err, "NAME=0 or NAME=1"));
+  r = cli({"stats", kData + "/no_such_file.bench"});
+  CHECK(r.code == 1 && has(r.err, "error:"));
+  CHECK(cli({}).code == 2);
+  CHECK(cli({"--frobnicate"}).code == 2);
+  CHECK(cli({"--var", "a=1", "stats", c17}).code == 2);  // --var is for scripts
+}
+
+TEST(cli_help_covers_every_command_and_option) {
+  const auto top = cli({"--help"});
+  CHECK(top.code == 0);
+  for (const auto& c : rith::cli::commands()) {
+    CHECK(has(top.out, "  " + c.name + " "));
+    const auto h = cli({c.name, "--help"});
+    const auto h2 = cli({"help", c.name});
+    CHECK(h.code == 0 && h.out == h2.out && has(h.out, "usage: rith " + c.name));
+    for (const auto& o : c.options) {
+      CHECK(has(h.out, "  " + o.name));
+      if (!has(h.out, "  " + o.name)) std::cerr << "  " << c.name << " help misses " << o.name << "\n";
+    }
+  }
+  CHECK(has(cli({"run", "--help"}).out, "--chains"));  // flow steps add their options
+  CHECK(cli({"--version"}).out == "rith " + rith::cli::version() + "\n");
+}
+
+TEST(json_values_round_trip) {
+  using rith::cli::Json;
+  Json j;
+  j["name"] = "a \"quoted\"\nline\t\x01";
+  j["n"] = std::size_t{42};
+  j["x"] = 0.125;
+  j["neg"] = -7;
+  j["ok"] = true;
+  j["none"] = Json();
+  j["list"].push_back(1);
+  j["list"].push_back("two");
+  j["empty"] = Json::object();
+  j["nested"]["deep"]["k"] = false;
+  for (int indent : {0, 2}) {
+    const Json back = Json::parse(j.dump(indent));
+    CHECK(back.dump() == j.dump());
+    CHECK(back.find("name")->as_string() == j.find("name")->as_string());
+    CHECK(back.find("n")->as_int() == 42 && back.find("x")->as_number() == 0.125);
+    CHECK(back.find("neg")->as_int() == -7 && back.find("ok")->as_bool());
+    CHECK(back.find("list")->size() == 2 && back.find("list")->at(1).as_string() == "two");
+  }
+  CHECK(j.items().front().first == "name");  // insertion order kept
+  CHECK_THROWS(Json::parse("{\"a\": }"), "json:");
+  CHECK_THROWS(Json::parse("[1, 2] x"), "trailing");
+}
+
+TEST(cli_json_report_matches_the_library) {
+  const auto r = cli({"atpg", kData + "/s27.bench", "--json", "-"});
+  CHECK(r.code == 0);
+  const auto j = rith::cli::Json::parse(r.out);  // nothing but the JSON on stdout
+  const auto lib = rith::run_atpg(load("s27.bench"));
+  const auto* res = j.find("result");
+  CHECK(res && j.find("command")->as_string() == "atpg" && j.find("exit_code")->as_int() == 0);
+  CHECK(res && res->find("detected")->as_int() == static_cast<long long>(lib.detected));
+  CHECK(res && res->find("patterns")->as_int() == static_cast<long long>(lib.patterns.size()));
+  CHECK(res && std::abs(res->find("coverage_pct")->as_number() - 100 * lib.coverage()) < 1e-6);
+  // To a file, with the normal text still printed.
+  const auto dir = fresh_dir("json");
+  const auto f = (dir / "fs.json").string();
+  const auto r2 = cli({"faultsim", kData + "/c17.bench", "--json", f, "--show-undetected", "5"});
+  CHECK(r2.code == 0 && has(r2.out, "coverage      100.00%") && has(r2.out, "wrote " + f));
+  const auto j2 = rith::cli::Json::parse(slurp(f));
+  CHECK(j2.find("result")->find("coverage_uncollapsed_pct")->as_number() == 100);
+  // A failing command still writes its report, with the error.
+  const auto f3 = (dir / "bad.json").string();
+  CHECK(cli({"stats", kData + "/missing.bench", "--json", f3}).code == 1);
+  const auto j3 = rith::cli::Json::parse(slurp(f3));
+  CHECK(j3.find("exit_code")->as_int() == 1 && j3.find("error"));
+}
+
+TEST(script_language) {
+  std::ostringstream out, err;
+  rith::cli::Session s(out, err);
+  s.vars["given"] = "from --var";
+  int code = s.run_script_text(
+      "# comment\n"
+      "set a hello ; set b \"$a world\"\n"
+      "puts $b\n"
+      "puts {no $substitution [here]}\n"
+      "set long \\\n   continued\n"
+      "puts \"${long}!\"\n"
+      "puts $given\n"
+      "foreach x {1 {2 3} 4} {\n  puts \"item $x\"\n}\n"
+      "puts -nonewline tail\n",
+      "t.tcl");
+  CHECK(code == 0);
+  CHECK(out.str() == "hello world\nno $substitution [here]\ncontinued!\nfrom --var\nitem 1\nitem 2 3\nitem 4\ntail");
+  if (code) std::cerr << err.str();
+
+  auto fails = [&](const std::string& text, const std::string& needle) {
+    std::ostringstream o, e;
+    rith::cli::Session t(o, e);
+    const int c = t.run_script_text(text, "f.tcl");
+    CHECK(c == 2 && has(e.str(), needle));
+    if (!has(e.str(), needle)) std::cerr << "  got: " << e.str();
+  };
+  fails("puts ok\n\nputs $nope\n", "f.tcl:3: no such variable 'nope'");
+  fails("puts {open\n", "missing close-brace");
+  fails("puts [stats x]\n", "command substitution");
+  fails("stast x\n", "did you mean stats?");
+  fails("set\n", "usage: set");
+
+  // rith commands run inside scripts; a failure stops the script with its line.
+  std::ostringstream o2, e2;
+  rith::cli::Session t2(o2, e2);
+  code = t2.run_script_text("stats " + kData + "/c17.bench -q\nstats missing.bench\nputs unreached\n", "g.tcl");
+  CHECK(code == 1 && has(e2.str(), "g.tcl:2: 'stats' failed") && !has(o2.str(), "unreached"));
+  CHECK(t2.history.size() == 2);
+  // --keep-going runs the rest and returns the first failure.
+  std::ostringstream o3, e3;
+  rith::cli::Session t3(o3, e3);
+  t3.keep_going = true;
+  code = t3.run_script_text("stats missing.bench\nputs reached\n", "h.tcl");
+  CHECK(code == 1 && has(o3.str(), "reached"));
+}
+
+TEST(cli_script_file) {
+  const auto dir = fresh_dir("script");
+  {
+    std::ofstream f(dir / "inner.tcl");
+    f << "puts \"inner sees $design\"\n";
+  }
+  {
+    std::ofstream f(dir / "flow.tcl");
+    f << "read_liberty " << kData << "/tiny.lib\n"
+      << "source inner.tcl\n"
+      << "stats " << kData << "/dc_style.v\n"
+      << "atpg " << kData << "/$design.bench -q --json " << (dir / "a.json").string() << "\n";
+  }
+  const auto all = (dir / "all.json").string();
+  const auto r = cli({"-f", (dir / "flow.tcl").string(), "--var", "design=c17", "--json", all});
+  CHECK(r.code == 0 && has(r.out, "inner sees c17") && has(r.out, "design   counter_dc"));
+  if (r.code) std::cerr << r.err;
+  const auto j = rith::cli::Json::parse(slurp(all));
+  CHECK(j.find("commands")->size() == 2 && j.find("exit_code")->as_int() == 0);
+  CHECK(rith::cli::Json::parse(slurp(dir / "a.json")).find("result")->find("coverage_pct")->as_number() == 100);
+  CHECK(cli({"-f", (dir / "missing.tcl").string()}).code == 1);
+}
+
+TEST(cli_run_whole_flow_on_a_library_netlist) {
+  const auto dir = fresh_dir("run");
+  const auto r = cli({"run", kData + "/dc_style.v", "--lib", kData + "/tiny.lib", "--tie", "rst_n=1", "--chains", "2",
+                      "-o", dir.string(), "-q"});
+  CHECK(r.code == 0);
+  if (r.code) std::cerr << r.err;
+  for (const char* f : {"dc_style_scan.v", "dc_style_scan.spf", "dc_style_scan.def", "dc_style_tessent.dofile",
+                        "dc_style_tessent.testproc", "dc_style_scan.rpt", "dc_style.stil", "dc_style.pat",
+                        "dc_style_report.json"})
+    CHECK(std::filesystem::exists(dir / f));
+  const auto j = rith::cli::Json::parse(slurp(dir / "dc_style_report.json"));
+  const auto* steps = j.find("steps");
+  CHECK(j.find("ok")->as_bool() && steps);
+  CHECK(steps->find("scan")->find("mission_mode_ok")->as_bool() && steps->find("scan")->find("shift_ok")->as_bool());
+  CHECK(steps->find("scan")->find("chains")->size() == 2);
+  CHECK(steps->find("atpg")->find("aborted")->as_int() == 0 && steps->find("atpg")->find("stil"));
+  // The STIL file, run cycle by cycle on the scan netlist the flow wrote, passes.
+  const auto lib = tiny_lib();
+  const auto el = rith::elaborate(rith::read_verilog_design_file((dir / "dc_style_scan.v").string()), &lib);
+  const auto run = run_stil(el.netlist, slurp(dir / "dc_style.stil"), 3);
+  CHECK(run.mismatches == 0 && run.compares > 0);
+  // The scan netlist still does the original job with scan enable off (and the
+  // old scan enable of the cell that already was a scan cell held off too).
+  const auto e = cli({"equiv", kData + "/dc_style.v", (dir / "dc_style_scan.v").string(), "--lib",
+                      kData + "/tiny.lib", "--tie", "test_se=0", "--tie", "se=0", "--ignore", "test_si1", "--ignore", "test_si2",
+                      "--ignore", "test_so1", "--ignore", "test_so2", "--ignore", "test_se"});
+  CHECK(e.code == 0);
+  if (e.code) std::cerr << e.out << e.err;
+}
+
+TEST(cli_run_on_a_bench_netlist) {
+  const auto dir = fresh_dir("run_bench");
+  const auto r = cli({"run", kData + "/s27.bench", "--points", "2", "-o", dir.string()});
+  CHECK(r.code == 0 && has(r.out, "== tpi ==") && has(r.out, "skipped: scan insertion needs"));
+  CHECK(std::filesystem::exists(dir / "s27.pat") && !std::filesystem::exists(dir / "s27.stil"));
+  const auto j = rith::cli::Json::parse(slurp(dir / "s27_report.json"));
+  CHECK(j.find("steps")->find("scan")->find("skipped"));
+  auto bad = cli({"run", kData + "/s27.bench", "--steps", "tpi,magic", "-o", dir.string()});
+  CHECK(bad.code == 2 && has(bad.err, "unknown flow step 'magic'"));
+  // A new step plugs in by name, gets its options in `run`, and sees the flow state.
+  rith::cli::register_flow_step({"count", "counts gates", {{"--count-label", "TEXT", "label", "", false, {}}},
+                                 [](rith::cli::Session& s, rith::cli::FlowState& st) {
+                                   st.steps["count"]["gates"] = st.netlist.size();
+                                   s.print("%s %zu\n", st.args->text("--count-label", "gates").c_str(),
+                                           st.netlist.size());
+                                 }});
+  const auto c = cli({"run", kData + "/s27.bench", "--steps", "count", "--count-label", "n", "-o", dir.string()});
+  CHECK(c.code == 0 && has(c.out, "n 17"));
+  CHECK(has(cli({"help", "run"}).out, "--count-label"));
+}
+
+TEST(cli_shell_keeps_going_and_reads_multi_line_commands) {
+  std::ostringstream out, err;
+  rith::cli::Session s(out, err);
+  std::istringstream in("set c " + kData + "/c17.bench\n"
+                        "stats missing.bench\n"            // fails; the shell goes on
+                        "foreach k {1 2} {\n  puts \"k=$k\"\n}\n"
+                        "stats $c \\\n  -q\n"
+                        "help stats\n"
+                        "exit 3\n"
+                        "puts unreached\n");
+  const int code = s.run_shell(in, false);
+  CHECK(code == 3);
+  CHECK(has(out.str(), "k=1\nk=2\n") && has(out.str(), "usage: rith stats") && !has(out.str(), "unreached"));
+  CHECK(has(err.str(), "'stats' failed"));
+  CHECK(s.history.size() == 2);
+  std::istringstream open("puts {x\n");
+  rith::cli::Session t(out, err);
+  CHECK(t.run_shell(open, false) == 2);
 }

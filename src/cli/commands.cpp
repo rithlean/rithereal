@@ -724,17 +724,33 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
         left.push_back(r.fault_list.faults[i]);
         idx.push_back(i);
       }
-    const auto credit = chain_test_detects(nl, tr, sc, left);
+    auto credit = chain_test_detects(nl, tr, sc, left);
     std::size_t n = 0, w = 0;
     chain_credit.assign(r.faults, 0);
     for (std::size_t k = 0; k < left.size(); ++k)
       if (credit[k]) ++n, w += r.fault_list.weight[idx[k]], chain_credit[idx[k]] = 1;
+    // The rest: simulate the whole file, shifting each pattern's real data
+    // (a stuck scan enable pin on one cell shows only then).
+    std::vector<Fault> rest_f;
+    std::vector<std::size_t> rest_k;
+    for (std::size_t k = 0; k < left.size(); ++k)
+      if (!credit[k]) rest_f.push_back(left[k]), rest_k.push_back(k);
+    const auto shift_credit = stil_detects(nl, tr, sc, r.patterns, rest_f);
+    std::size_t n_shift = 0;
+    for (std::size_t m = 0; m < rest_f.size(); ++m)
+      if (shift_credit[m]) {
+        const std::size_t k = rest_k[m];
+        credit[k] = 1;
+        ++n_shift, w += r.fault_list.weight[idx[k]], chain_credit[idx[k]] = 1;
+      }
     const double cov = 100.0 * static_cast<double>(r.detected_uncollapsed + w) / static_cast<double>(r.uncollapsed);
     s.print("chain test    detects %zu of the %zu faults capture patterns do not (scan paths)\n", n, left.size());
+    s.print("shifting      detects %zu more while loading and unloading the patterns\n", n_shift);
     s.print("coverage      %.2f%% fault coverage with the chain test (uncollapsed)\n", cov);
     st["scan_enable"] = tc.se_port;
     st["scan_enable_active_high"] = tc.se_active_high;
     st["chain_test_detects"] = n;
+    st["shift_detects"] = n_shift;
     st["coverage_with_chain_test_pct"] = cov;
     Json& rest = st["not_by_chain_test"] = Json::array();
     for (std::size_t k = 0; k < left.size(); ++k)

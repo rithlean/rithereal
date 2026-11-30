@@ -1797,6 +1797,31 @@ void check_stil_round_trip(const rith::Netlist& nl, const rith::TraceResult& tr,
     }
   }
   CHECK(credited > 0);  // scan-path faults exist in every test netlist
+  // Whole-file credit: a superset of the chain test's, and every fault it
+  // claims fails the real STIL too, for any power-up state. Checked on the
+  // uncollapsed faults the capture patterns miss plus each scan enable branch.
+  std::vector<rith::Fault> more = left;
+  const rith::GateId se_g = nl.find(sc.se_port);
+  for (const auto& f : rith::build_fault_list(nl, false).faults)
+    if (f.pin >= 0 && nl.fanins(f.gate)[static_cast<std::size_t>(f.pin)] == se_g) more.push_back(f);
+  const auto whole = rith::stil_detects(nl, tr, sc, r.patterns, more);
+  std::size_t whole_n = 0, whole_extra = 0;
+  for (std::size_t i = 0; i < more.size(); ++i) {
+    if (i < left.size()) CHECK(!credit[i] || whole[i]);
+    if (!whole[i]) continue;
+    ++whole_n;
+    if (i >= left.size() || !credit[i]) ++whole_extra;
+    for (std::uint64_t seed : {1, 2, 3}) {
+      const bool caught = run_stil(nl, os.str(), seed, &more[i]).mismatches > 0;
+      CHECK(caught);
+      if (!caught) {
+        std::cerr << "  " << what << ": whole-file simulation claims " << rith::describe(nl, more[i]) << " but misses it\n";
+        return;
+      }
+    }
+  }
+  std::cerr << "  " << what << ": whole-file simulation detects " << whole_n << " of " << more.size() << " ("
+            << whole_extra << " beyond the chain test)\n";
   // And every fault the capture patterns detect really fails the STIL.
   for (std::size_t i = 0; i < r.faults; i += 3)
     if (r.status[i] == rith::AtpgOutcome::Detected) CHECK(run_stil(nl, os.str(), 5, &r.fault_list.faults[i]).mismatches > 0);

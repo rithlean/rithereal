@@ -57,6 +57,17 @@ struct StilSummary {
 std::vector<char> chain_test_detects(const Netlist& nl, const TraceResult& chains, const StilConfig& cfg,
                                      const std::vector<Fault>& faults);
 
+// The faults among `faults` that the whole STIL file detects: the same
+// sequential three-valued simulation, over every cycle write_stil_patterns
+// writes for these patterns (test_setup, the chain test, then each pattern's
+// load with its scan data, its capture with the inputs forced and outputs
+// measured, and the unloads). Inputs keep their last forced value while
+// shifting, as on a tester. This credits faults that only show while shifting
+// real pattern data, such as a stuck scan enable pin on one cell, as TetraMAX
+// does. Costs one simulation of the whole file per 63 faults.
+std::vector<char> stil_detects(const Netlist& nl, const TraceResult& chains, const StilConfig& cfg,
+                               const std::vector<TestCube>& patterns, const std::vector<Fault>& faults);
+
 // Throws std::runtime_error when the netlist cannot be tested through its
 // chains as they are: flops on no chain, broken chains, flops on a falling or
 // inverted clock, or a clock that is not an input.

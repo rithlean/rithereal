@@ -50,9 +50,9 @@ as redundant in capture; shifting the chains tests them.
 | `SignalGroups` | `_pi` (every input, clocks included, as TetraMAX writes it), `_po` (outputs), `_clk`, `_si`, `_so` |
 | `ScanStructures` | one `ScanChain` per traced chain: length, ports, `ScanInversion`, cells in shift order (`!` where the data inverts), master clock |
 | `Timing` | one 100 ns cycle: inputs at 0 ns (`0 1 Z N`), outputs strobed at 40 ns (`L H T X`), clock pulse 45 to 55 ns |
-| `Procedures` | `load_unload`: scan enable on, `Shift` with a clock pulse per bit; `capture_<clock>` (`multiclock_capture` with several clocks): force `_pi` with clocks at 0, measure `_po`, then pulse the clocks; `capture`: the same without the pulse |
+| `Procedures` | `load_unload`: scan enable on and async resets off, `Shift` with a clock pulse per bit; `capture_<clock>` (`multiclock_capture` with several clocks): force `_pi` with clocks at 0, measure `_po`, then pulse the clocks; `capture`: the same without the pulse |
 | `MacroDefs` | `test_setup`: clocks 0, scan enable off, held inputs |
-| `Pattern` | the chain test (two flush loads), then per pattern: `load_unload` (previous pattern's expected scan-out, this pattern's scan-in), then `capture` (inputs, expected outputs); a last `load_unload` unloads the final pattern |
+| `Pattern` | the chain test (two flush loads), the reset test if the design has async resets, then per pattern: `load_unload` (previous pattern's expected scan-out, this pattern's scan-in), then `capture` (inputs, expected outputs); a last `load_unload` unloads the final pattern |
 
 ### Bit order and inversion
 
@@ -105,6 +105,19 @@ shifting, the inputs keep their last forced value, as on a tester. It prints
 `shifting  detects N more`, and those faults are DS in the TetraMAX classes. It costs
 one run of the whole file per 63 faults, so it runs only on what the chain test leaves.
 
+## The reset test
+
+With asynchronous resets (`StilConfig::resets`, filled by `rith atpg` from
+`async_inputs`), capture patterns hold them off, so a reset pin stuck off would go
+unseen. A reset test follows the chain test: one load puts every reset flop at the
+opposite of its reset value (1 for a clear, 0 for a preset), then the `capture`
+procedure (no clock pulse) forces the resets on with everything else as in capture,
+measures the outputs, and the next unload expects the reset values. `rith atpg` prints
+`chain test + reset test + N patterns`. Its credit comes from the same whole-file
+simulation (`stil_detects`), in which a clear or preset that is on forces the state at
+once, between clock edges too, in three-valued logic (an unknown control makes a 1
+unknown).
+
 ## Checking it
 
 A STIL file can be internally consistent and still wrong: a cell order reversed, an
@@ -123,7 +136,10 @@ the faults the capture patterns detect is checked the same way. In the two test
 netlists the chain test detects 10 of 16 and 8 of 11 of the faults capture leaves.
 The whole-file credit is checked the same way, on those faults plus every scan
 enable branch: each fault it claims must fail the real file from three power-up
-states, and it must claim everything the chain test does. Writing the first check found a real gap: with a single flush load, `test_si1` stuck-at-0
+states, and it must claim everything the chain test does. On `dc_style` with its
+`rst_n`, the faults on the clear gates are in that list too: the reset test adds 4 to
+what the file detects, and every one of them fails the interpreter, which applies the
+clears at once as well. Writing the first check found a real gap: with a single flush load, `test_si1` stuck-at-0
 on a two-cell chain was never seen, which is why there are two loads.
 
 The netlists: two hand-made chains in Yosys cells (an inversion inside one chain, an
@@ -157,4 +173,6 @@ and report any expected value they disagree with.
   check paths between clock domains.
 - One capture cycle per pattern (stuck-at). Only the chain test's shifts are counted
   for scan-path faults; the shifts of the ATPG patterns would detect more.
-- Asynchronous sets and resets are not modelled: hold them inactive with `--tie`.
+- Asynchronous sets and resets must come from input ports (through buffers or
+  inverters) to be held off and tested; one driven by logic is not held, and a pattern
+  that turns it on in capture may not match the tester.

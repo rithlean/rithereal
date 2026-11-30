@@ -81,6 +81,9 @@ struct ScanResult {
   // Input ports that were the scan enable of restitched cells, with their
   // inactive value; mission-mode checks hold them there.
   std::map<std::string, bool> old_scan_enables;
+  // Input ports that drive asynchronous clears and presets, with their inactive
+  // value (async_inputs); the protocol files hold them off while shifting.
+  std::map<std::string, bool> resets;
   std::vector<std::string> warnings;
   std::size_t scanned() const;
 };

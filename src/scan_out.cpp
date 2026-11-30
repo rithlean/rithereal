@@ -178,19 +178,24 @@ void write_stil_protocol(std::ostream& out, const Design& d, const ScanResult& r
     out << "    V { " << q(clk) << " = P; }\n  }\n";
   }
   out << "  \"load_unload\" {\n    W \"_default_WFT_\";\n";
-  out << "    C { \"_clk\" = " << repeat(nc, "0") << "; " << q(r.se_port) << " = 1; \"_so\" = " << repeat(nso, "X")
-      << "; }\n";
+  out << "    C { \"_clk\" = " << repeat(nc, "0") << "; " << q(r.se_port) << " = 1;";
+  for (const auto& [n, v] : r.resets) out << " " << q(n) << " = " << (v ? 1 : 0) << ";";
+  out << " \"_so\" = " << repeat(nso, "X") << "; }\n";
   out << "    V { " << q(r.se_port) << " = 1; }\n";
   out << "    Shift { V { \"_si\" = " << repeat(nsi, "#") << "; \"_so\" = " << repeat(nso, "#") << "; \"_clk\" = "
       << repeat(nc, "P") << "; } }\n  }\n";
   out << "}\n\n";
   out << "MacroDefs {\n  \"test_setup\" {\n    W \"_default_WFT_\";\n";
-  out << "    V { \"_clk\" = " << repeat(nc, "0") << "; " << q(r.se_port) << " = 0; }\n  }\n}\n";
+  out << "    V { \"_clk\" = " << repeat(nc, "0") << "; " << q(r.se_port) << " = 0;";
+  for (const auto& [n, v] : r.resets) out << " " << q(n) << " = " << (v ? 1 : 0) << ";";
+  out << " }\n  }\n}\n";
 }
 
 void write_tessent_dofile(std::ostream& out, const Design& d, const ScanResult& r, const std::string& testproc_path) {
   out << "// Tessent setup for " << d.name << ", written by rithereal\n";
   for (const auto& clk : clocks_of(r)) out << "add_clocks 0 " << clk << "\n";
+  // Asynchronous resets are clocks to Tessent, with their off state.
+  for (const auto& [n, v] : r.resets) out << "add_clocks " << (v ? 1 : 0) << " " << n << "\n";
   out << "add_input_constraints " << r.se_port << " -c0\n";
   out << "add_scan_groups grp1 " << testproc_path << "\n";
   for (const auto& c : r.chains) out << "add_scan_chains " << c.name << " grp1 " << c.si_port << " " << c.so_port << "\n";
@@ -205,6 +210,7 @@ void write_tessent_testproc(std::ostream& out, const Design& d, const ScanResult
   out << "   period 100 ;\nend;\n\n";
   out << "procedure test_setup =\n   timeplate gen_tp1 ;\n   cycle =\n      force " << r.se_port << " 0 ;\n";
   for (const auto& clk : clocks) out << "      force " << clk << " 0 ;\n";
+  for (const auto& [n, v] : r.resets) out << "      force " << n << " " << (v ? 1 : 0) << " ;\n";
   out << "   end ;\nend;\n\n";
   out << "procedure shift =\n   scan_group grp1 ;\n   timeplate gen_tp1 ;\n   cycle =\n      force_sci ;\n"
          "      measure_sco ;\n";
@@ -212,7 +218,9 @@ void write_tessent_testproc(std::ostream& out, const Design& d, const ScanResult
   out << "   end;\nend;\n\n";
   out << "procedure load_unload =\n   scan_group grp1 ;\n   timeplate gen_tp1 ;\n   cycle =\n";
   for (const auto& clk : clocks) out << "      force " << clk << " 0 ;\n";
-  out << "      force " << r.se_port << " 1 ;\n   end ;\n   apply shift " << longest(r) << " ;\nend;\n";
+  out << "      force " << r.se_port << " 1 ;\n";
+  for (const auto& [n, v] : r.resets) out << "      force " << n << " " << (v ? 1 : 0) << " ;\n";
+  out << "   end ;\n   apply shift " << longest(r) << " ;\nend;\n";
 }
 
 }  // namespace rith

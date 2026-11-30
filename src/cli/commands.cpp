@@ -603,6 +603,16 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
     if (tr.chains.empty()) throw std::runtime_error("--stil: no scan chains found from scan enable " + tc.se_port);
     cfg.hold[tc.se_port] = !tc.se_active_high;
   }
+  // Asynchronous resets: held off in capture (unless --tie says otherwise); the
+  // STIL reset test turns them on.
+  std::vector<GateId> untraced;
+  std::map<std::string, bool> resets;
+  for (const auto& [name, v] : async_inputs(nl, &untraced))
+    if (cfg.hold.emplace(name, v).second) resets.emplace(name, v);
+  if (!untraced.empty())
+    s.err() << "warning: " << untraced.size() << " flop(s), such as " << nl.gate(untraced.front()).name
+            << ", have an asynchronous set/reset driven by logic, not an input; it is not held off, and a\n"
+            << "         pattern that turns it on in capture may not match the tester\n";
   std::vector<CellPin> pins;
   if (req.pin_faults) {
     pins = loaded.cell_pins.empty() ? gate_pins(nl) : loaded.cell_pins;
@@ -697,15 +707,19 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
     sc.se_port = tc.se_port;
     sc.se_active_high = tc.se_active_high;
     sc.hold = req.cfg.hold;
+    sc.hold.insert(resets.begin(), resets.end());
+    sc.resets = resets;
     sc.cell_names = loaded.inst_of;
     Json& st = j["stil"];
     if (!req.stil_file.empty()) {
       StilSummary sum;
       write_text_file(s, req.stil_file,
                       [&](std::ostream& o) { sum = write_stil_patterns(o, nl, tr, r.patterns, sc); });
-      s.print("stil          %s: chain test + %zu patterns, %zu chain(s), longest %zu, %zu tester cycles\n",
-              req.stil_file.c_str(), sum.patterns, sum.chains, sum.longest, sum.tester_cycles);
+      s.print("stil          %s: chain test + %s%zu patterns, %zu chain(s), longest %zu, %zu tester cycles\n",
+              req.stil_file.c_str(), sum.reset_test ? "reset test + " : "", sum.patterns, sum.chains, sum.longest,
+              sum.tester_cycles);
       st["file"] = req.stil_file;
+      st["reset_test"] = sum.reset_test;
       st["patterns"] = sum.patterns;
       st["chains"] = sum.chains;
       st["longest"] = sum.longest;
@@ -745,7 +759,11 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
       }
     const double cov = 100.0 * static_cast<double>(r.detected_uncollapsed + w) / static_cast<double>(r.uncollapsed);
     s.print("chain test    detects %zu of the %zu faults capture patterns do not (scan paths)\n", n, left.size());
-    s.print("shifting      detects %zu more while loading and unloading the patterns\n", n_shift);
+    if (sc.resets.empty())
+      s.print("shifting      detects %zu more while loading and unloading the patterns\n", n_shift);
+    else
+      s.print("shifting      detects %zu more in the reset test and while loading and unloading the patterns\n",
+              n_shift);
     s.print("coverage      %.2f%% fault coverage with the chain test (uncollapsed)\n", cov);
     st["scan_enable"] = tc.se_port;
     st["scan_enable_active_high"] = tc.se_active_high;

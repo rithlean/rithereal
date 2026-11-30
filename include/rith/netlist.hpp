@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -46,6 +47,14 @@ struct Gate {
   std::string name;
   GateId clock = kNoGate;  // only for Dff
   bool falling_edge = false;  // only for Dff: clocked on the falling edge
+  // Only for Dff: gates whose value 1 means the asynchronous clear (Q = 0) or
+  // preset (Q = 1) is active; kNoGate if the flop has none. The flop's D input
+  // already includes them (clear ? 0 : preset ? 1 : D, what a clock edge with the
+  // control active leaves), so the cycle-based view is right whenever they do not
+  // change the state between clock edges: ATPG holds them inactive, and the
+  // sequential simulators in stil.hpp apply them as they act on the tester.
+  GateId async_clear = kNoGate;
+  GateId async_preset = kNoGate;
 };
 
 class NetlistError : public std::runtime_error {
@@ -66,6 +75,7 @@ class Netlist {
   void define(GateId id, GateType type, std::vector<GateId> fanins = {});
   GateId add_gate(GateType type, std::string_view net, std::vector<GateId> fanins = {});
   void set_clock(GateId flop, GateId clock, bool falling_edge = false);
+  void set_async(GateId flop, GateId clear, GateId preset);
   void add_output(std::string port, GateId driver);
   // Validates arity and drivers, builds CSR fanin/fanout, topological order and levels.
   void finalize();
@@ -108,5 +118,11 @@ class Netlist {
   std::vector<std::uint32_t> levels_;
   std::uint32_t depth_ = 0;
 };
+
+// The inputs that drive asynchronous clears and presets through buffers and
+// inverters, with the value that keeps them inactive (e.g. rst_n -> 1). Controls
+// that come from logic, or that need an input at both values, are not traced;
+// `untraced` (if given) gets their flops.
+std::map<std::string, bool> async_inputs(const Netlist& nl, std::vector<GateId>* untraced = nullptr);
 
 }  // namespace rith

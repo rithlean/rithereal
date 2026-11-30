@@ -106,9 +106,7 @@ flowchart TD
   D -->|assign| AS["assign(): constant gives Const0/Const1;<br/>net gives Buf; ~net gives Not"] --> C
   D -->|instance| IN["instance()"] --> C
   C -->|done| E["each output port bit: add_output,<br/>or ParseError 'never driven'"]
-  E --> F{"flops with async set/reset seen?"}
-  F -->|yes| W["add a warning: assumed inactive in test mode"] --> G
-  F -->|no| G["Netlist::finalize()"]
+  E --> G["Netlist::finalize()"]
   G --> Z(["Elaboration"])
 ```
 
@@ -141,14 +139,24 @@ flowchart TD
   C -->|no| X2["ParseError: cell has no pin ..."]
   C -->|yes| D{"cell has an ff group?"}
   D -->|yes| E["name the flop after the net on the output<br/>whose function is just IQ (the Q pin),<br/>else 'inst/IQ'"]
-  E --> F["build(next_state) gives the D logic;<br/>define the flop as Dff(D)"]
+  E --> F["build(next_state) gives the D logic;<br/>build(clear), build(preset) as 'inst/$clear', 'inst/$preset';<br/>define the flop as Dff(clear ? 0 : preset ? 1 : D), set_async"]
   F --> G{"clocked_on is a single pin<br/>or NOT of a pin?"}
   G -->|no| X3["ParseError: only a single clock pin supported"]
-  G -->|yes| H["set_clock(pin's net, falling edge if negated);<br/>count async clear/preset;<br/>record flop_of_instance"]
+  G -->|yes| H["set_clock(pin's net, falling edge if negated);<br/>record flop_of_instance"]
   D -->|no| I
   H --> I["for each connected output pin<br/>(except the Q pin already done):<br/>build(its function) onto the pin's net"]
   I --> Z(["done"])
 ```
+
+**Asynchronous clear and preset.** A Liberty `ff` group's `clear` and `preset` become
+gates named `<instance>/$clear` and `<instance>/$preset` that are 1 while the control
+is active, and the flop's D input becomes `clear ? 0 : preset ? 1 : D` (clear wins).
+That is what the flop holds after a clock edge with the control on, so the
+cycle-based view stays right as long as the control does not change the state between
+edges. ATPG holds the reset inputs off ([`async_inputs`](netlist.md) finds them), and
+the STIL simulators apply the controls as they act on a tester, between edges too.
+The RN pin is then an ordinary modelled pin with two faults.
+
 
 `build(expr, out)` turns a `LibExpr` tree into gates, recursively:
 

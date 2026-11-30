@@ -33,7 +33,7 @@ struct TracedChain {
 struct TraceConfig {
   std::string se_port;          // scan enable input
   bool se_active_high = true;
-  std::map<std::string, bool> tie;  // other inputs held constant during shift
+  std::map<std::string, bool> tie;  // other inputs held constant during shift (async resets: off by default)
   std::size_t blocks = 4;       // 64-pattern blocks per signature
   std::uint64_t seed = 1;
 };

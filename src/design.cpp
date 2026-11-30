@@ -499,9 +499,6 @@ class Elaborator {
           nl_.add_output(b, g);
           pins_.push_back({b, g, Fault::kOutputPin, kNoGate});
         }
-    if (async_ignored_)
-      nl_.warnings.push_back(std::to_string(async_ignored_) +
-                             " flop(s) have asynchronous set/reset; they are assumed inactive in test mode");
     if (latches_)
       nl_.warnings.push_back(std::to_string(latches_) +
                              " latch(es) modeled as transparent (output follows data_in), as for lockup latches");
@@ -511,7 +508,7 @@ class Elaborator {
       throw ParseError(file_, 0, e.what());
     }
     // A port net that only clocks flops, or only reaches pins the model leaves
-    // out (async set/reset), shares their fault class.
+    // out (no function reads them), shares their fault class.
     std::vector<GateId> clocks(nl_.size(), kNoGate);
     for (GateId f : nl_.flops())
       if (nl_.gate(f).clock != kNoGate) clocks[nl_.gate(f).clock] = f;
@@ -687,6 +684,8 @@ class Elaborator {
     };
     if (latch) count(parse_fn(latch->data_in));
     if (ff && !ff->next_state.empty()) count(parse_fn(ff->next_state));
+    if (ff && !ff->clear.empty()) count(parse_fn(ff->clear));
+    if (ff && !ff->preset.empty()) count(parse_fn(ff->preset));
     for (const auto& p : lc.pins)
       if (p.dir == LibPin::Dir::Output && !p.function.empty() && inst.net_on(p.name) != kNoNet &&
           !(ff && trim_copy(p.function) == ff->iq))
@@ -766,8 +765,28 @@ class Elaborator {
     if (ff) {
       if (ff->next_state.empty() || ff->clocked_on.empty())
         fail("flop cell '" + lc.name + "' lacks next_state or clocked_on");
-      const GateId dn = build(parse_fn(ff->next_state), kNoGate);
+      GateId dn = build(parse_fn(ff->next_state), kNoGate);
+      // Asynchronous clear and preset: a gate that is 1 while each is active.
+      GateId clr = kNoGate, pre = kNoGate;
+      if (!ff->clear.empty()) {
+        clr = nl_.get_or_declare(name + "/$clear");
+        build(parse_fn(ff->clear), clr);
+      }
+      if (!ff->preset.empty()) {
+        pre = nl_.get_or_declare(name + "/$preset");
+        build(parse_fn(ff->preset), pre);
+      }
+      // In the cycle-based view the flop captures clear ? 0 : preset ? 1 : D, which is
+      // what it holds after a clock edge with the control active (clear wins).
+      auto add = [&](GateType t, std::vector<GateId> fi) {
+        const GateId gid = fresh();
+        drive(gid, t, std::move(fi));
+        return gid;
+      };
+      if (pre != kNoGate) dn = add(GateType::Or, {dn, pre});
+      if (clr != kNoGate) dn = add(GateType::And, {dn, add(GateType::Not, {clr})});
       drive(flop, GateType::Dff, {dn});
+      if (clr != kNoGate || pre != kNoGate) nl_.set_async(flop, clr, pre);
       const LibExpr clk = parse_fn(ff->clocked_on);
       const bool falling = clk.op == LibExpr::Op::Not && clk.args[0].op == LibExpr::Op::Var;
       const LibExpr& clk_pin = falling ? clk.args[0] : clk;
@@ -776,7 +795,6 @@ class Elaborator {
              "\"; only a single clock pin (either edge) is supported");
       const NetId cn = inst.net_on(clk_pin.var);
       if (cn != kNoNet) nl_.set_clock(flop, g(cn), falling);
-      if (!ff->clear.empty() || !ff->preset.empty()) ++async_ignored_;
       flop_of_[idx] = flop;
     }
     for (const auto& p : lc.pins) {
@@ -829,7 +847,6 @@ class Elaborator {
   std::vector<CellPin> pins_;
   std::vector<GateId> created_;  // gates the current instance made
   std::set<GateId> unmodeled_nets_;
-  std::size_t async_ignored_ = 0;
   std::size_t latches_ = 0;
 };
 

@@ -22,6 +22,7 @@
 #include "rith/fault.hpp"
 #include "rith/design.hpp"
 #include "rith/io.hpp"
+#include "rith/plugin.hpp"
 #include "rith/sat.hpp"
 #include "rith/scan.hpp"
 #include "rith/sim.hpp"
@@ -2039,7 +2040,7 @@ TEST(cli_usage_errors_are_clear) {
   CHECK(cli({"--frobnicate"}).code == 2);
   CHECK(cli({"--var", "a=1", "stats", c17}).code == 2);  // --var is for scripts
   r = cli({"atpg", c17, "--faults", "cells"});
-  CHECK(r.code == 2 && has(r.err, "--faults must be nets or pins"));
+  CHECK(r.code == 2 && has(r.err, "--faults must be nets, pins or a plugin's fault list"));
 }
 
 TEST(cli_atpg_pin_faults) {
@@ -2302,3 +2303,234 @@ TEST(cli_session_loaded_design) {
   CHECK(t.run_script_text("atpg -q\nwhy \"G17 SA0\"\n", "z.tcl") == 0);
   CHECK(has(o2.str(), "fault         G17 SA0 (last atpg: detected)") && has(o2.str(), "decisions"));
 }
+
+// ---------------------------------------------------------------------------
+// Plugins
+// ---------------------------------------------------------------------------
+namespace {
+
+// A circuit with random-pattern-resistant faults: a 12-input AND whose output
+// only reaches the output through an OR with another input.
+std::string hard_bench(const std::filesystem::path& dir) {
+  std::string b;
+  for (int i = 0; i < 12; ++i) b += "INPUT(a" + std::to_string(i) + ")\n";
+  b += "INPUT(b)\nOUTPUT(y)\nOUTPUT(z)\n";
+  b += "w = AND(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11)\n";
+  b += "x = NOT(w)\ny = OR(x, b)\nz = XOR(a0, b)\n";
+  const auto p = dir / "hard.bench";
+  std::ofstream(p) << b;
+  return p.string();
+}
+
+// Observe points on the first K nets a method may use (a deliberately simple method).
+std::vector<rith::TestPoint> first_k(const rith::plugin::TpiRequest& req, rith::plugin::Context& ctx) {
+  std::vector<rith::TestPoint> v;
+  const auto skip = static_cast<std::size_t>(ctx.params.integer("skip", 0));
+  std::size_t seen = 0;
+  for (rith::GateId g = 0; g < req.netlist->size() && v.size() < req.max_points; ++g)
+    if (req.may_use(g) && seen++ >= skip) v.push_back({g, rith::TpKind::Observe});
+  (*ctx.report)["skipped"] = skip;
+  ctx.print("first-k: done");
+  return v;
+}
+
+void test_plugin_init(rith::plugin::Registry& r) {
+  r.add_tpi_method({"test-first-k", "observe the first nets", "", {{"skip", "N", "nets to skip", "0"}}, first_k});
+  r.add_tpi_method({"test-on-input", "a broken method: a point on an input", "", {},
+                    [](const rith::plugin::TpiRequest& req, rith::plugin::Context&) {
+                      return std::vector<rith::TestPoint>{{req.netlist->inputs()[0], rith::TpKind::Observe}};
+                    }});
+  r.add_atpg_heuristic({"test-reverse", "reverse list order", "", {},
+                        [](const rith::Netlist&, const rith::FaultList& fl, const std::vector<char>&,
+                           rith::plugin::Context&) {
+                          std::vector<std::size_t> o(fl.faults.size());
+                          for (std::size_t i = 0; i < o.size(); ++i) o[i] = o.size() - 1 - i;
+                          return o;
+                        },
+                        nullptr});
+  rith::cli::FlowStep step;
+  step.name = "test-step";
+  step.summary = "says hello";
+  step.run = [](rith::cli::Session& s, rith::cli::FlowState& st) {
+    s.print("hello from a plugin step\n");
+    st.steps["test-step"]["said"] = "hello";
+  };
+  r.add_flow_step(std::move(step));
+}
+
+void ensure_test_plugin() {
+  static bool done = false;
+  if (done) return;
+  done = true;
+  static const rith::plugin::Descriptor d{rith::plugin::kApiVersion, RITH_PLUGIN_ABI, "test-plugin", "1.0",
+                                          "methods for the tests", test_plugin_init};
+  rith::plugin::load_static(d);
+}
+
+}  // namespace
+
+TEST(plugin_params_and_registry_checks) {
+  using rith::plugin::Params;
+  const Params p({{"n", "12"}, {"x", "0.5"}, {"on", ""}, {"off", "no"}, {"bad", "1x"}});
+  CHECK(p.integer("n", 0) == 12 && p.integer("missing", 7) == 7);
+  CHECK(p.number("x", 0) == 0.5 && p.flag("on") && !p.flag("off") && p.flag("missing", true));
+  CHECK(p.text("n") == "12" && p.text("missing", "d") == "d");
+  CHECK_THROWS(p.integer("bad", 0), "expects a whole number");
+  CHECK_THROWS(p.flag("n"), "expects 1/0");
+  // Version and ABI are checked before anything else; names must be free.
+  ensure_test_plugin();
+  const rith::plugin::Descriptor old{rith::plugin::kApiVersion + 1, RITH_PLUGIN_ABI, "old", "1", "", test_plugin_init};
+  CHECK_THROWS(rith::plugin::load_static(old), "plugin API version");
+  const rith::plugin::Descriptor other{rith::plugin::kApiVersion, "some-other-lib", "other", "1", "", test_plugin_init};
+  CHECK_THROWS(rith::plugin::load_static(other), "same compiler");
+  const rith::plugin::Descriptor again{rith::plugin::kApiVersion, RITH_PLUGIN_ABI, "test-plugin", "1", "", test_plugin_init};
+  CHECK_THROWS(rith::plugin::load_static(again), "already loaded");
+  const rith::plugin::Descriptor clash{rith::plugin::kApiVersion, RITH_PLUGIN_ABI, "clash", "1", "",
+                                       [](rith::plugin::Registry& r) {
+                                         r.add_tpi_method({"greedy", "", "", {}, first_k});
+                                       }};
+  CHECK_THROWS(rith::plugin::load_static(clash), "tpi method greedy is already registered by built-in");
+  const rith::plugin::Descriptor cmd{rith::plugin::kApiVersion, RITH_PLUGIN_ABI, "cmdclash", "1", "",
+                                     [](rith::plugin::Registry& r) {
+                                       rith::cli::CommandSpec c;
+                                       c.name = "atpg";
+                                       c.run = [](rith::cli::Session&, const rith::cli::Args&) { return 0; };
+                                       r.add_command(c);
+                                     }};
+  CHECK_THROWS(rith::plugin::load_static(cmd), "command atpg already exists");
+  CHECK(rith::plugin::find_tpi_method("greedy") && rith::plugin::owner_of("tpi method greedy") == "built-in");
+  CHECK(rith::plugin::owner_of("tpi method test-first-k") == "test-plugin");
+  CHECK_THROWS(rith::plugin::load(kData + "/c17.bench"), "c17.bench");  // not a shared library
+  CHECK_THROWS(rith::plugin::load(kData + "/no_such.so"), "no such file");
+}
+
+TEST(plugin_tpi_method_runs_like_the_built_in_one) {
+  ensure_test_plugin();
+  const auto dir = fresh_dir("plugin_tpi");
+  const std::string bench = hard_bench(dir), out = (dir / "tp.bench").string();
+  auto r = cli({"tpi", bench, "--method", "test-first-k", "--points", "2", "--param", "skip=1", "-o", out,
+                "--json", (dir / "r.json").string()});
+  CHECK(r.code == 0 && has(r.out, "method test-first-k from test-plugin") && has(r.out, "first-k: done"));
+  const auto j = rith::cli::Json::parse(slurp(dir / "r.json"));
+  const auto& res = *j.find("result");
+  CHECK(res.find("method")->as_string() == "test-first-k" && res.find("points")->size() == 2);
+  CHECK(res.find("plugin")->find("skipped")->as_int() == 1 && res.find("params")->find("skip"));
+  CHECK(res.find("expected_escapes_before") && res.find("coverage_after_pct"));
+  // The netlist written has the two observe flops.
+  const auto tp = rith::read_netlist_file(out);
+  CHECK(tp.flops().size() == 2);
+  // A bad point, an unknown method or parameter: clear errors.
+  r = cli({"tpi", bench, "--method", "test-on-input"});
+  CHECK(r.code == 1 && has(r.err, "not a net a test point can go on"));
+  r = cli({"tpi", bench, "--method", "test-frist-k"});
+  CHECK(r.code == 2 && has(r.err, "unknown tpi method") && has(r.err, "did you mean test-first-k?"));
+  r = cli({"tpi", bench, "--method", "test-first-k", "--param", "skp=1"});
+  CHECK(r.code == 2 && has(r.err, "unknown -param 'skp'") && has(r.err, "did you mean skip?"));
+  r = cli({"tpi", bench, "--param", "refine-every=0", "--points", "1"});  // greedy's own params
+  CHECK(r.code == 0 && has(r.out, "greedy on COP;"));
+}
+
+TEST(plugin_atpg_hooks_in_the_engine) {
+  const auto nl = load("s27.bench");
+  rith::AtpgConfig base;
+  const auto ref = rith::run_atpg(nl, base);
+  // Fault order: any order gives the same coverage; bad indices are ignored.
+  rith::AtpgConfig rev = base;
+  std::size_t calls = 0;
+  rev.fault_order = [&](const rith::Netlist&, const rith::FaultList& fl, const std::vector<char>& det) {
+    ++calls;
+    CHECK(det.size() == fl.faults.size());
+    std::vector<std::size_t> o = {999999, 0, 0};
+    for (std::size_t i = fl.faults.size(); i-- > 0;) o.push_back(i);
+    return o;
+  };
+  const auto r = rith::run_atpg(nl, rev);
+  CHECK(calls == 1 && r.detected == ref.detected && r.errors.empty());
+  // Seed patterns are fault-simulated first; useful ones are kept.
+  rith::AtpgConfig seeded = base;
+  const std::size_t width = nl.inputs().size() + nl.flops().size();
+  seeded.seed_patterns = [&](const rith::Netlist&, const rith::FaultList&) {
+    return std::vector<rith::TestCube>(3, rith::TestCube(width, -1));
+  };
+  const auto s = rith::run_atpg(nl, seeded);
+  CHECK(s.seed_patterns_kept >= 1 && s.detected == ref.detected && s.errors.empty());
+  seeded.seed_patterns = [&](const rith::Netlist&, const rith::FaultList&) {
+    return std::vector<rith::TestCube>(1, rith::TestCube(width + 1, 0));
+  };
+  CHECK_THROWS(rith::run_atpg(nl, seeded), "seed pattern has");
+  // A fault list of its own.
+  rith::AtpgConfig own = base;
+  own.fault_list = [](const rith::Netlist& n) {
+    rith::FaultList fl;
+    fl.faults.push_back({n.find("G17"), rith::Fault::kOutputPin, false});
+    fl.weight = {1};
+    fl.uncollapsed = 1;
+    return fl;
+  };
+  const auto o = rith::run_atpg(nl, own);
+  CHECK(o.faults == 1 && o.detected == 1 && o.patterns.size() == 1);
+}
+
+TEST(plugin_atpg_heuristic_and_flow_step_through_cli) {
+  ensure_test_plugin();
+  const std::string s27 = kData + "/s27.bench";
+  auto r = cli({"atpg", s27, "--heuristic", "test-reverse"});
+  CHECK(r.code == 0 && has(r.out, "heuristic     test-reverse from test-plugin") && has(r.out, "coverage      100.00%"));
+  r = cli({"atpg", s27, "--heuristic", "nope"});
+  CHECK(r.code == 2 && has(r.err, "unknown atpg heuristic 'nope'"));
+  r = cli({"atpg", s27, "--heuristic", "test-reverse", "--param", "x=1"});
+  CHECK(r.code == 2 && has(r.err, "unknown -param 'x'") && has(r.err, "it takes none"));
+  // A plugin's flow step in `rith run`, and run-wide -param checking.
+  const auto dir = fresh_dir("plugin_run");
+  r = cli({"run", s27, "--steps", "test-step,atpg", "--heuristic", "test-reverse", "-o", dir.string()});
+  CHECK(r.code == 0 && has(r.out, "hello from a plugin step"));
+  CHECK(has(slurp(dir / "s27_report.json"), "\"said\": \"hello\""));
+  r = cli({"run", s27, "--steps", "tpi,atpg", "--tpi-method", "test-first-k", "--param", "skip=1", "--points", "1",
+           "-o", dir.string()});
+  CHECK(r.code == 0 && has(r.out, "method test-first-k"));
+  r = cli({"run", s27, "--steps", "tpi,atpg", "--param", "skip=1", "-o", dir.string()});
+  CHECK(r.code == 2 && has(r.err, "unknown -param 'skip' for tpi method greedy"));
+  // `plugins` lists built-in and plugin methods with their owners.
+  r = cli({"plugins"});
+  CHECK(r.code == 0 && has(r.out, "test-plugin") && has(r.out, "test-first-k") && has(r.out, "[built-in]") &&
+        has(r.out, "-param skip=N"));
+}
+
+#ifdef RITH_EXAMPLE_PLUGIN
+TEST(plugin_shared_library_example) {
+  const std::string so = RITH_EXAMPLE_PLUGIN;
+  const auto& info = rith::plugin::load(so);
+  CHECK(info.name == "example" && !info.file.empty() && info.provides.size() == 5);
+  CHECK(&rith::plugin::load(so) == &info);  // a second load is a no-op
+  CHECK(rith::plugin::find_tpi_method("observe-cop") && rith::plugin::find_fault_list_method("stems"));
+  const auto dir = fresh_dir("plugin_so");
+  const std::string bench = hard_bench(dir);
+  // --plugin before the command (already loaded here: a no-op), the plugin's own command.
+  auto r = cli({"--plugin", so, "worst-observed", bench, "--top", "2"});
+  CHECK(r.code == 0 && has(r.out, "obs"));
+  r = cli({"atpg", bench, "--faults", "stems", "--heuristic", "hardest-first"});
+  CHECK(r.code == 0 && has(r.out, "fault list stems from example") && has(r.out, "coverage      100.00%"));
+  r = cli({"atpg", bench, "--heuristic", "weighted-random", "--param", "patterns=128", "--json", "-"});
+  CHECK(r.code == 0 && has(r.out, "\"seed_patterns_kept\""));
+  // The research loop: the same design, two TPI methods, one compare table.
+  std::ostringstream out, err;
+  rith::cli::Session s(out, err);
+  const std::string script = "plugin " + so + "\n" + "load " + bench + "\n" +
+                             "checkpoint base\n"
+                             "tpi -points 2 -patterns 2000 -q\n"
+                             "atpg -q\n"
+                             "restore base\n"
+                             "tpi -points 2 -patterns 2000 -method observe-cop -param min-gain=0 -q\n"
+                             "atpg -heuristic hardest-first -q\n"
+                             "compare\n";
+  const int code = s.run_script_text(script, "plugins.tcl");
+  CHECK(code == 0);
+  if (code) std::cerr << err.str();
+  CHECK(s.runs.size() == 2);
+  if (s.runs.size() == 2) {
+    CHECK(has(s.runs[0].find("state")->as_string(), "hard > tpi 1 points"));  // greedy stops when points stop helping
+    CHECK(has(s.runs[1].find("state")->as_string(), "hard > tpi observe-cop 2 points > atpg heuristic hardest-first"));
+  }
+  CHECK(has(out.str(), "hard > tpi observe-cop 2 points > atpg heuristic hardest-first"));  // compare shows it all
+}
+#endif

@@ -12,6 +12,7 @@
 #include "rith/chains.hpp"
 #include "rith/cli.hpp"
 #include "rith/design.hpp"
+#include "rith/plugin.hpp"
 #include "rith/stil.hpp"
 #include "rith/tpi.hpp"
 
@@ -53,8 +54,26 @@ struct ChainSearch {
 };
 TraceResult find_chains(const Netlist& nl, const ChainSearch& cs, TraceConfig& cfg);
 
+// ---- plugins (plugin.cpp) ----
+// -param NAME=VALUE options.
+plugin::Params plugin_params(const Args& a);
+// UsageError for a -param no chosen method declares.
+void check_params(const plugin::Params& p,
+                  const std::vector<std::pair<std::string, const std::vector<plugin::Param>*>>& methods);
+// What a method gets: params, seed, text output through the session, its report.
+plugin::Context plugin_context(Session& s, std::uint64_t seed, plugin::Params p, Json& report);
+
+// The TPI method a command uses: -method (tpi) or --tpi-method (run), default greedy.
+struct TpiChoice {
+  const plugin::TpiMethod* method = nullptr;
+  plugin::Params params;
+  bool builtin() const;
+};
+TpiChoice tpi_choice(const Args& a, bool check_params_now = true);
+
 // tpi: chooses the points, prints them and the before/after fault simulation.
-TpiResult tpi_select(Session& s, const Netlist& nl, const TpiConfig& cfg, const std::string& enable, Json& out);
+TpiResult tpi_select(Session& s, const Netlist& nl, TpiConfig cfg, const std::string& enable, Json& out,
+                     const TpiChoice& method);
 // Inserts chosen points into a mapped design and checks mission mode (enable = 0).
 bool tpi_insert_design(Session& s, Design& d, const Netlist& nl, const TpiResult& r, const std::string& enable,
                        const std::string& clock, const Elaboration& before, const std::string& out_name, Json& out);
@@ -81,8 +100,15 @@ struct AtpgRequest {
   std::size_t show_aborted = 0;
   bool show_chain_left = false;
   bool pin_faults = false;     // --faults pins: faults on cell pins and ports, with TetraMAX-style classes
+  const plugin::AtpgHeuristic* heuristic = nullptr;  // -heuristic NAME
+  const plugin::FaultListMethod* fault_list = nullptr;  // -faults NAME (a plugin's)
+  plugin::Params params;      // -param NAME=VALUE for both
 };
-// --faults nets|pins (nets is the default).
+// -heuristic, -faults NAME and -param into the request; UsageError for unknown names.
+void atpg_plugin_options(const Args& a, AtpgRequest& req, bool check_params_now = true);
+// "heuristic X, faults Y" for the run's label; empty when neither is used.
+std::string atpg_method_label(const AtpgRequest& req);
+// --faults nets|pins|NAME (nets is the default); true for pins.
 bool pin_faults_option(const Args& a);
 struct AtpgRun {
   AtpgResult r;
@@ -123,5 +149,6 @@ int trace_fault(Session& s, const Netlist& nl, const std::string& fault, const A
 // Option lists shared by the standalone commands and `rith run`.
 std::vector<OptionSpec> atpg_engine_options();
 std::vector<OptionSpec> chain_search_options();
+std::vector<OptionSpec> tpi_method_options(const std::string& method_option);
 
 }  // namespace rith::cli::detail

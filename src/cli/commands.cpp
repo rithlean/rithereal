@@ -102,15 +102,13 @@ std::vector<OptionSpec> atpg_engine_options() {
       {"--no-sat", "", "skip the SAT fallback", "", false, {}},
       {"--tie", "PORT=0|1", "hold an input at a value in every pattern (reset, test mode)", "", true, {}},
       {"--show-aborted", "N", "list up to N aborted faults", "0", false, {}},
-      {"--faults", "nets|pins", "where faults go: every net, or cell pins and ports only (as TetraMAX counts)", "nets", false, {}},
+      {"--faults", "nets|pins|NAME", "where faults go: every net, cell pins and ports only (as TetraMAX counts), or a plugin's fault list", "nets", false, {}},
+      {"--heuristic", "NAME", "a plugin's ATPG heuristic: fault order and/or starting patterns (see 'rith plugins')", "default", false, {}},
+      {"--param", "NAME=VALUE", "a parameter of the chosen method(s); repeatable", "", true, {}},
   };
 }
 
-bool pin_faults_option(const Args& a) {
-  const std::string m = a.text("--faults", "nets");
-  if (m != "nets" && m != "pins") throw UsageError("--faults must be nets or pins, not '" + m + "'");
-  return m == "pins";
-}
+bool pin_faults_option(const Args& a) { return a.text("--faults", "nets") == "pins"; }
 
 namespace {
 
@@ -476,18 +474,47 @@ int cmd_scan(Session& s, const Args& a) {
 }  // namespace
 
 // ---- tpi ----
-TpiResult tpi_select(Session& s, const Netlist& nl, const TpiConfig& cfg, const std::string& enable, Json& j) {
+TpiResult tpi_select(Session& s, const Netlist& nl, TpiConfig cfg, const std::string& enable, Json& j,
+                     const TpiChoice& m) {
   auto t0 = std::chrono::steady_clock::now();
-  const auto r = select_test_points(nl, cfg);
+  TpiResult r;
+  std::string how;
+  Json plugin_report = Json::object();
+  if (m.builtin()) {
+    cfg.refine_every = static_cast<std::size_t>(std::max(0LL, m.params.integer("refine-every", static_cast<long long>(cfg.refine_every))));
+    cfg.shortlist = static_cast<std::size_t>(std::max(1LL, m.params.integer("shortlist", static_cast<long long>(cfg.shortlist))));
+    r = select_test_points(nl, cfg);
+    how = "greedy on COP" + (cfg.refine_every ? ", re-aimed by fault sim every " + std::to_string(cfg.refine_every) + " points" : std::string());
+  } else {
+    // A plugin's method: rith checks its points and scores them with the same COP cost.
+    plugin::TpiRequest req;
+    req.netlist = &nl;
+    req.max_points = cfg.max_points;
+    req.patterns = cfg.patterns;
+    req.observe = cfg.observe;
+    req.control = cfg.control;
+    req.candidates = plugin::tpi_candidates(nl, cfg.allowed);
+    auto ctx = plugin_context(s, cfg.seed, m.params, plugin_report);
+    r.points = m.method->select(req, ctx);
+    plugin::check_test_points(req, r.points, m.method->name);
+    for (std::size_t k = 0; k <= r.points.size(); ++k)
+      r.cost.push_back(tpi_cost(nl, compute_cop_with(nl, std::span<const TestPoint>(r.points.data(), k)), cfg.patterns));
+    how = "method " + m.method->name + " from " + plugin::owner_of("tpi method " + m.method->name) + ", scored by COP";
+  }
   const double select_s = seconds_since(t0);
   s.print("design        %s (%zu gates, %zu flops)\n", nl.name.c_str(), nl.size(), nl.flops().size());
-  const std::string how =
-      cfg.refine_every ? ", re-aimed by fault sim every " + std::to_string(cfg.refine_every) + " points" : "";
-  s.print("test points   %zu chosen in %.2f s (greedy on COP%s; cost = expected escapes after %zu patterns)\n",
+  s.print("test points   %zu chosen in %.2f s (%s; cost = expected escapes after %zu patterns)\n",
           r.points.size(), select_s, how.c_str(), cfg.patterns);
   s.print("\n  #  kind        net                              expected escapes\n");
   s.print("  -  -           -                                %.1f\n", r.cost[0]);
   j["design"] = nl.name;
+  j["method"] = m.method->name;
+  j["method_from"] = plugin::owner_of("tpi method " + m.method->name);
+  if (!m.params.values().empty()) {
+    Json& jp = j["params"] = Json::object();
+    for (const auto& [k, v] : m.params.values()) jp[k] = v;
+  }
+  if (plugin_report.size()) j["plugin"] = plugin_report;
   j["expected_escapes_before"] = r.cost[0];
   Json& pts = j["points"] = Json::array();
   for (std::size_t k = 0; k < r.points.size(); ++k) {
@@ -571,7 +598,7 @@ int cmd_tpi(Session& s, const Args& a) {
   if (a.has("--cop-only")) cfg.refine_every = 0;
   const std::string enable = a.text("--enable", "tp_en");
   Json& j = s.result();
-  const auto r = tpi_select(s, nl, cfg, enable, j);
+  const auto r = tpi_select(s, nl, cfg, enable, j, tpi_choice(a));
 
   const std::string out = a.text("-o");
   if (out.empty()) return 0;
@@ -608,6 +635,9 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
     pins = loaded.cell_pins.empty() ? gate_pins(nl) : loaded.cell_pins;
     cfg.pins = &pins;
   }
+  Json plugin_report = Json::object();
+  if (req.heuristic || req.fault_list)
+    plugin::apply_to_atpg(cfg, req.heuristic, req.fault_list, plugin_context(s, cfg.seed, req.params, plugin_report));
   const auto t0 = std::chrono::steady_clock::now();
   AtpgRun run;
   run.chains = chains;
@@ -619,6 +649,9 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
   if (req.pin_faults)
     s.print("faults        %zu collapsed, %zu on cell pins and ports (%s)\n", r.faults, r.uncollapsed,
             loaded.cell_pins.empty() ? "each gate is a cell" : "library cells");
+  else if (req.fault_list)
+    s.print("faults        %zu collapsed, %zu uncollapsed (fault list %s from %s)\n", r.faults, r.uncollapsed,
+            req.fault_list->name.c_str(), plugin::owner_of("fault list " + req.fault_list->name).c_str());
   else
     s.print("faults        %zu collapsed, %zu uncollapsed\n", r.faults, r.uncollapsed);
   s.print("detected      %zu\n", r.detected);
@@ -633,8 +666,13 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
   if (cfg.sat_conflicts)
     s.print("sat           %zu faults PODEM aborted: %zu detected, %zu proved redundant\n", r.sat_calls,
             r.sat_detected, r.sat_redundant);
-  s.print("patterns      %zu (%zu random and %zu PODEM/SAT before compaction)\n", r.patterns.size(),
-          r.random_patterns_kept, r.deterministic_patterns);
+  if (r.seed_patterns_kept || (req.heuristic && req.heuristic->seed_patterns))
+    s.print("patterns      %zu (%zu from %s, %zu random and %zu PODEM/SAT before compaction)\n", r.patterns.size(),
+            r.seed_patterns_kept, req.heuristic ? req.heuristic->name.c_str() : "seeds", r.random_patterns_kept,
+            r.deterministic_patterns);
+  else
+    s.print("patterns      %zu (%zu random and %zu PODEM/SAT before compaction)\n", r.patterns.size(),
+            r.random_patterns_kept, r.deterministic_patterns);
   if (cfg.merge_tries)
     s.print("merging       %zu faults added to tests in %zu tries (dynamic compaction)\n", r.merged, r.merge_tries);
   s.print("backtracks    %zu\n", r.backtracks);
@@ -642,8 +680,19 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
                                                 " learned implications) + unique sensitization"
                                           : "plain PODEM";
   s.print("engine        %s\n", engine.c_str());
+  if (req.heuristic)
+    s.print("heuristic     %s from %s\n", req.heuristic->name.c_str(),
+            plugin::owner_of("atpg heuristic " + req.heuristic->name).c_str());
   s.print("time          %.2f s\n", secs);
   j["design"] = nl.name;
+  if (req.heuristic) j["heuristic"] = req.heuristic->name;
+  if (req.fault_list) j["fault_list"] = req.fault_list->name;
+  if (!req.params.values().empty()) {
+    Json& jp = j["params"] = Json::object();
+    for (const auto& [k, v] : req.params.values()) jp[k] = v;
+  }
+  if (plugin_report.size()) j["plugin"] = plugin_report;
+  if (r.seed_patterns_kept) j["seed_patterns_kept"] = r.seed_patterns_kept;
   j["gates"] = nl.size();
   j["inputs"] = nl.inputs().size();
   j["scan_cells"] = nl.flops().size();
@@ -832,6 +881,7 @@ int cmd_atpg(Session& s, const Args& a) {
   req.show_aborted = a.count("--show-aborted", 0);
   req.show_chain_left = a.has("--show-chain-left");
   req.pin_faults = pin_faults_option(a);
+  atpg_plugin_options(a, req);
   return atpg_run(s, loaded, req, s.result()).ok ? 0 : 1;
 }
 
@@ -889,8 +939,11 @@ void add_builtin_commands() {
         {"--cop-only", "", "pure COP greedy, no fault-sim re-aiming", "", false, {}},
         {"-o", "FILE", "write the netlist with the points added", "report only", false, {"--output"}},
         {"--enable", "NAME", "test point enable input", "tp_en", false, {}},
-        {"--clock", "PORT", "(Verilog + lib) clock for the new observe flops", "the busiest clock", false, {}}},
+        {"--clock", "PORT", "(Verilog + lib) clock for the new observe flops", "the busiest clock", false, {}},
+        {"--method", "NAME", "how points are chosen: greedy, or a plugin's method (see 'rith plugins')", "greedy", false, {}},
+        {"--param", "NAME=VALUE", "a parameter of the chosen method; repeatable", "", true, {}}},
        {"rith tpi s9234.bench --points 4 -o s9234_tp.bench",
+        "rith --plugin ./mytpi.so tpi s9234.bench --method mytpi --param depth=3",
         "rith tpi s9234.v --lib cells.lib --points 16 -o s9234_tp.v"},
        cmd_tpi});
   register_command({"scan", "[<netlist.v>]", "insert mux-D scan chains, keep cell names",

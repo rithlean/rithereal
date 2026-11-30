@@ -147,6 +147,7 @@ struct FlowState {
   std::size_t tp_points = 0;           // test points inserted so far
   std::vector<std::string> history;    // what was done to it, e.g. "tpi 8 points"
   std::shared_ptr<AtpgState> atpg;     // set by the atpg step
+  bool params_checked = false;         // `rith run` checked -param against every step's methods
   std::string path(const std::string& suffix) const;  // out_dir/base + suffix
 };
 

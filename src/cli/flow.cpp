@@ -80,13 +80,15 @@ void step_tpi(Session& s, FlowState& st) {
   cfg.seed = a.count("--seed", 1);
   if (a.has("--cop-only")) cfg.refine_every = 0;
   const std::string enable = a.text("--enable", "tp_en");
+  const TpiChoice method = tpi_choice(a, !st.params_checked);
+  const std::string what = method.builtin() ? "tpi " : "tpi " + method.method->name + " ";
 
   if (st.design_mode) {
     const auto before = elaborate(st.design, s.library(), st.input);
     const Netlist& nl = before.netlist;
     cfg.allowed.assign(nl.size(), 0);  // real nets only, not inside cells
     for (GateId g = 0; g < nl.size(); ++g) cfg.allowed[g] = st.design.find_net(nl.gate(g).name) != kNoNet;
-    const auto r = tpi_select(s, nl, cfg, enable, j);
+    const auto r = tpi_select(s, nl, cfg, enable, j, method);
     if (r.points.empty()) {
       s.print("no test point helps; the netlist is unchanged\n");
       return;
@@ -100,12 +102,12 @@ void step_tpi(Session& s, FlowState& st) {
     }
     st.tp_enable = enable;
     st.tp_points += r.points.size();
-    st.history.push_back("tpi " + std::to_string(r.points.size()) + " points");
+    st.history.push_back(what + std::to_string(r.points.size()) + " points");
     st.atpg.reset();  // the design changed
     if (!ok) st.failed = true;
     return;
   }
-  const auto r = tpi_select(s, st.netlist, cfg, enable, j);
+  const auto r = tpi_select(s, st.netlist, cfg, enable, j, method);
   if (r.points.empty()) {
     s.print("no test point helps; the netlist is unchanged\n");
     return;
@@ -119,7 +121,7 @@ void step_tpi(Session& s, FlowState& st) {
   }
   st.tp_enable = enable;
   st.tp_points += r.points.size();
-  st.history.push_back("tpi " + std::to_string(r.points.size()) + " points");
+  st.history.push_back(what + std::to_string(r.points.size()) + " points");
   st.atpg.reset();
 }
 
@@ -178,6 +180,7 @@ void step_atpg(Session& s, FlowState& st) {
   req.show_aborted = a.count("--show-aborted", 0);
   req.show_chain_left = a.has("--show-chain-left");
   req.pin_faults = pin_faults_option(a);
+  atpg_plugin_options(a, req, !st.params_checked);
   if (st.write_files) req.patterns_file = st.path(".pat");
   req.chains.tie = cfg.hold;
   req.chains.polarity = a.text("--se-active", "auto");
@@ -212,6 +215,7 @@ void step_atpg(Session& s, FlowState& st) {
   state->tested = std::move(l);
   std::string label = st.base;
   for (const auto& h : st.history) label += " > " + h;
+  if (const auto m = atpg_method_label(req); !m.empty()) label += " > atpg " + m;
   state->label = label;
   st.atpg = std::move(state);
 }
@@ -294,6 +298,23 @@ int cmd_run(Session& s, const Args& a) {
     }
     chosen.push_back(f);
   }
+  {
+    // -param applies to every method the flow uses; check them all together.
+    std::vector<std::pair<std::string, const std::vector<plugin::Param>*>> used;
+    bool tpi = false;
+    for (const auto* f : chosen) tpi = tpi || f->name == "tpi";
+    TpiChoice tc;
+    if (tpi) {
+      tc = tpi_choice(a, false);
+      used.emplace_back("tpi method " + tc.method->name, &tc.method->params);
+    }
+    AtpgRequest probe;
+    atpg_plugin_options(a, probe, false);
+    if (probe.heuristic) used.emplace_back("atpg heuristic " + probe.heuristic->name, &probe.heuristic->params);
+    if (probe.fault_list) used.emplace_back("fault list " + probe.fault_list->name, &probe.fault_list->params);
+    check_params(plugin_params(a), used);
+    st.params_checked = true;
+  }
   const std::filesystem::path in(st.input);
   st.base = in.stem().string();
   st.out_dir = a.text("-o", st.base + "_rith");
@@ -363,7 +384,8 @@ void add_flow_command() {
                        {"--control-only", "", "only control points", "", false, {}},
                        {"--cop-only", "", "pure COP greedy, no fault-sim re-aiming", "", false, {}},
                        {"--enable", "NAME", "test point enable input", "tp_en", false, {}},
-                       {"--clock", "PORT", "clock for the new observe flops", "the busiest clock", false, {}}},
+                       {"--clock", "PORT", "clock for the new observe flops", "the busiest clock", false, {}},
+                       tpi_method_options("--tpi-method")[0], tpi_method_options("--tpi-method")[1]},
                       step_tpi});
   register_flow_step({"scan", "mux-D scan insertion with mission-mode and shift checks",
                       {{"--chains", "N", "total number of chains", "one per clock domain", false, {}},

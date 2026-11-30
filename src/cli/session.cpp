@@ -15,6 +15,7 @@
 #endif
 
 #include "rith/cli.hpp"
+#include "rith/plugin.hpp"
 
 namespace rith::cli {
 
@@ -179,6 +180,12 @@ int main(const std::vector<std::string>& args, std::ostream& out, std::ostream& 
   std::size_t i = 0;
   std::size_t cmd_at = args.size();
   try {
+    plugin::load_from_environment();
+  } catch (const std::exception& e) {
+    err << "error: " << e.what() << "\n";
+    return 1;
+  }
+  try {
     for (; i < args.size(); ++i) {
       const std::string& t = args[i];
       auto value = [&]() -> const std::string& {
@@ -216,6 +223,14 @@ int main(const std::vector<std::string>& args, std::ostream& out, std::ostream& 
         const auto eq = v.find('=');
         if (eq == std::string::npos || eq == 0) throw UsageError("--var expects NAME=VALUE, got '" + v + "'");
         s.vars[v.substr(0, eq)] = v.substr(eq + 1);
+      } else if (t == "--plugin") {
+        const std::string file = value();
+        try {
+          plugin::load(file);
+        } catch (const std::exception& e) {
+          err << "error: " << e.what() << "\n";
+          return 1;
+        }
       } else if (t == "--keep-going") {
         s.keep_going = true;
       } else if (t == "--lib") {

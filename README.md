@@ -20,7 +20,8 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Developer options: `-DRITH_SANITIZE=ON` (address and UB sanitizers), `-DRITH_WERROR=ON`.
+Developer options: `-DRITH_SANITIZE=ON` (address and UB sanitizers), `-DRITH_WERROR=ON`,
+`-DRITH_PLUGINS=OFF` (static libraries, no plugin loading).
 
 ## Use
 
@@ -62,6 +63,21 @@ and leave out the scan ports:
 ```sh
 build/rith --lib cells.lib equiv dc_scan.v rith_scan.v --tie SE=0 --ignore SI --ignore SO     --ignore test_si1 --ignore test_so1
 ```
+
+### Plugins: your own method, rith's flow
+
+A research method (a TPI algorithm, an ATPG fault order or starting patterns, a fault
+list, a whole new command) can live in a plugin: a shared library rith loads at run
+time. rith then does the rest (netlist reading, insertion with library cells, checks,
+fault simulation, ATPG, STIL, JSON, `compare`).
+
+```sh
+build/rith --plugin build/plugins/rith_example_plugin.so plugins     # list what it adds
+build/rith --plugin build/plugins/rith_example_plugin.so tpi s9234.bench -method observe-cop -points 8
+build/rith --plugin build/plugins/rith_example_plugin.so atpg s9234.bench -heuristic hardest-first
+```
+
+How to write one: [docs/modules/plugins.md](docs/modules/plugins.md).
 
 ### Existing scan chains
 
@@ -230,9 +246,10 @@ a 50k-gate random circuit (133k collapsed faults, 4,096 patterns) takes about 6 
 How the code works, with block diagrams and a flowchart per module: [docs/](docs/README.md).
 
 ```
-include/rith/   public headers (netlist, eval, sim, io, design, liberty, fault, testability, scan, tpi, atpg)
+include/rith/   public headers (netlist, eval, sim, io, design, liberty, fault, testability, scan, tpi, atpg, plugin)
 src/            library sources
 tools/          the `rith` command
+plugins/        example plugin (TPI method, ATPG heuristics, fault list, command)
 tests/          tests and test netlists (ISCAS c17, s27, Yosys-style sample)
 ```
 

@@ -22,6 +22,7 @@ Start with the architecture page, then open the module you want to read about.
 | [STIL test patterns](modules/stil.md) | Writing ATPG patterns as shift and capture cycles a tester can run | `include/rith/stil.hpp`, `src/stil.cpp` |
 | [Test point insertion](modules/tpi.md) | Choosing and adding test points | `include/rith/tpi.hpp`, `src/tpi.cpp` |
 | [Test generation (ATPG)](modules/atpg.md) | PODEM and SAT test generation, redundancy proofs, compaction | `include/rith/atpg.hpp`, `src/atpg.cpp`, `include/rith/sat.hpp`, `src/sat.cpp` |
+| [Plugins](modules/plugins.md) | Adding a TPI method, ATPG heuristic, fault list or command from a shared library, without touching rith | `include/rith/plugin.hpp`, `src/cli/plugin.cpp`, `plugins/example/` |
 | [The `rith` command](modules/cli.md) | The command-line program that ties it together | `tools/rith_main.cpp`, `src/cli/` |
 | [Tests and CI](modules/tests.md) | How the code is checked | `tests/test_main.cpp`, `tests/data/`, `.github/workflows/ci.yml`, `CMakeLists.txt` |
 

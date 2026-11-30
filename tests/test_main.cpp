@@ -1210,6 +1210,49 @@ TEST(pin_fault_list_counts_pins) {
   }
 }
 
+TEST(tied_pin_faults_are_tested) {
+  // A pin tied to 0 stuck at 1 is a real defect (the tie-off broken): it gets
+  // a fault, and PODEM and SAT must agree with brute force on it. Stuck at the
+  // tied value is untestable and counted as tied.
+  std::size_t tie_faults = 0;
+  for (std::uint64_t seed = 1; seed <= 120; ++seed) {
+    const auto nl = small_random_netlist(4 + seed % 6, 20 + seed % 40, seed % 4, seed);
+    const auto pins = rith::gate_pins(nl);
+    const auto fl = rith::build_pin_fault_list(nl, pins, false);
+    const auto testable = brute_force_testable(nl, fl);
+    rith::Podem podem(nl, seed % 2 == 0);
+    rith::SatTestGenerator sat(nl);
+    rith::PodemConfig cfg;
+    cfg.backtrack_limit = 0;
+    cfg.learning = seed % 2 == 0;
+    for (std::size_t i = 0; i < fl.faults.size(); ++i) {
+      const auto& f = fl.faults[i];
+      const rith::GateId site = f.pin < 0 ? f.gate : nl.fanins(f.gate)[static_cast<std::size_t>(f.pin)];
+      const auto t = nl.gate(site).type;
+      if (t != rith::GateType::Const0 && t != rith::GateType::Const1) continue;
+      ++tie_faults;
+      CHECK(f.stuck_at_one == (t == rith::GateType::Const0));
+      for (int engine = 0; engine < 2; ++engine) {
+        const auto r = engine ? sat.generate(f) : podem.generate(f, cfg);
+        bool ok = r.outcome == (testable[i] ? rith::AtpgOutcome::Detected : rith::AtpgOutcome::Redundant);
+        if (ok && testable[i]) ok = cube_detects(nl, f, r.cube, 0x5555555555555555ULL);
+        CHECK(ok);
+        if (!ok) {
+          std::cerr << "  seed " << seed << ": " << rith::describe(nl, f) << " with " << (engine ? "SAT" : "PODEM")
+                    << ": " << rith::to_string(r.outcome) << ", testable " << testable[i] << "\n";
+          return;
+        }
+      }
+    }
+    // The flow on the pin list: no internal errors, nothing aborted.
+    rith::AtpgConfig ac;
+    ac.pins = &pins;
+    const auto r = rith::run_atpg(nl, ac);
+    CHECK(r.errors.empty() && r.aborted == 0);
+  }
+  CHECK(tie_faults > 20);
+}
+
 TEST(library_cell_pins) {
   // Every pin of every cell (and every port) appears once; pins the function
   // reads twice get a buffer; clocks, async resets and tie-offs are set aside.

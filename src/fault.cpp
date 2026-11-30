@@ -5,6 +5,8 @@
 #include <atomic>
 #include <bit>
 #include <functional>
+#include <map>
+#include <tuple>
 #include <thread>
 #include <numeric>
 #include <random>
@@ -103,6 +105,7 @@ FaultList build(const Netlist& nl, bool collapse, const std::vector<CellPin>* pi
   out.unused = unused;
   // How many uncollapsed faults (pin faults, with `pins`) each entry of `all` is.
   std::vector<std::uint32_t> mult(all.size(), 1);
+  std::map<std::tuple<GateId, std::int32_t, bool>, std::size_t> tie_index;  // faults on tied pins
   if (pins) {
     std::fill(mult.begin(), mult.end(), 0);
     out.uncollapsed = 0;
@@ -119,7 +122,25 @@ FaultList build(const Netlist& nl, bool collapse, const std::vector<CellPin>* pi
         if (pin_index[p.gate][pi] >= 0) idx = pin_index[p.gate][pi];
         at = nl.fanins(p.gate)[pi];
       }
-      if (is_constant(nl.gate(at).type)) { out.tied += 2; continue; }
+      if (is_constant(nl.gate(at).type)) {
+        // Stuck at the tied value: untestable. Stuck at the other value is a
+        // real defect (the tie-off broken), with its own fault: on the pin's
+        // branch if the constant fans out, else on the constant's stem.
+        out.tied += 1;
+        const bool other = nl.gate(at).type == GateType::Const0;
+        const Fault tf = (p.pin != Fault::kOutputPin && branches[at] >= 2)
+                             ? Fault{p.gate, p.pin, other}
+                             : Fault{at, Fault::kOutputPin, other};
+        if (!live[at] && !(p.pin != Fault::kOutputPin && pin_live(p.gate))) { out.unused += 1; continue; }
+        auto [it, fresh] = tie_index.try_emplace(std::make_tuple(tf.gate, tf.pin, tf.stuck_at_one), all.size());
+        if (fresh) {
+          all.push_back(tf);
+          mult.push_back(0);
+        }
+        mult[it->second] += 1;
+        out.uncollapsed += 1;
+        continue;
+      }
       if (idx < 0) idx = stem_index[at];
       if (idx < 0) { out.unused += 2; continue; }
       mult[static_cast<std::size_t>(idx)] += 1;

@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "rith/fault.hpp"
 #include "rith/liberty.hpp"
 #include "rith/netlist.hpp"
 
@@ -112,10 +113,14 @@ struct Elaboration {
   Netlist netlist;
   // For each instance: the Dff gate it became, or kNoGate if it is not a flop.
   std::vector<GateId> flop_of_instance;
+  // Every cell pin and port, mapped onto the gates (for a pin fault list).
+  std::vector<CellPin> cell_pins;
 };
 
 // Expands the design into primitive gates (see read_verilog for what is
-// understood). Throws ParseError naming the instance on anything unsupported.
+// understood). A library cell input pin that the cell's function reads more
+// than once (a MUX select, a scan flop's SE) gets one buffer named
+// "<instance>/<pin>", so the pin's fault is a single fault site. Throws ParseError naming the instance on anything unsupported.
 Elaboration elaborate(const Design& d, const Library* lib = nullptr, const std::string& filename = "<verilog>");
 
 }  // namespace rith

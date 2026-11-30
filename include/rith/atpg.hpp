@@ -151,6 +151,9 @@ struct AtpgConfig {
   std::uint64_t seed = 1;              // random phase and X fill
   unsigned threads = 0;                // fault simulation threads
   std::map<std::string, bool> hold;    // inputs held at a value in every pattern (see HeldInputs)
+  // Faults on these cell pins only (build_pin_fault_list), as TetraMAX and
+  // Tessent count them; null = every net (build_fault_list).
+  const std::vector<CellPin>* pins = nullptr;
 };
 
 struct AtpgResult {
@@ -175,6 +178,31 @@ struct AtpgResult {
 };
 
 AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg = {});
+
+// Fault classes as TetraMAX reports them, counted in uncollapsed faults:
+//   DS  detected by simulation: a capture pattern, or the chain test;
+//   DI  detected by implication: the clock pin of a cell on a traced scan chain
+//       (if it were stuck, shifting would fail);
+//   UD  undetectable: proved redundant without any held input, on a tie-off,
+//       or in logic no output or flop can see;
+//   AU  ATPG untestable: proved untestable only because of the held inputs
+//       (--tie, scan enable off), or not proved either way after the hold;
+//   ND  not detected: aborted, or a pin the gate model leaves out.
+// Test coverage is (DS + DI) / (all - UD), TetraMAX's default; fault coverage
+// is (DS + DI) / all.
+struct FaultClasses {
+  std::size_t ds = 0, di = 0, ud = 0, au = 0, nd = 0;
+  std::size_t total() const { return ds + di + ud + au + nd; }
+  double test_coverage() const { return total() > ud ? double(ds + di) / double(total() - ud) : 1.0; }
+  double fault_coverage() const { return total() ? double(ds + di) / double(total()) : 1.0; }
+};
+
+// `chain_credit` (per collapsed fault, may be empty) marks faults the chain test
+// detects; `on_chain` (per gate, may be empty) marks flops on a traced chain.
+// Faults the run proved redundant under held inputs are checked again by SAT
+// without them, at `sat_conflicts` per fault, to split UD from AU.
+FaultClasses classify_faults(const Netlist& nl, const AtpgResult& r, const AtpgConfig& cfg,
+                             const std::vector<char>& chain_credit = {}, const std::vector<char>& on_chain = {});
 
 // Plain-text patterns: a header naming the inputs and scan cells, then one
 // line of 0/1 per pattern.

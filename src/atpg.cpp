@@ -2,6 +2,7 @@
 #include "rith/atpg.hpp"
 
 #include <algorithm>
+#include <memory>
 #include <ostream>
 #include <random>
 #include <span>
@@ -984,7 +985,7 @@ Word valid_mask(std::size_t n) { return n >= 64 ? kAllOnes : (Word{1} << n) - 1;
 
 AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
   AtpgResult res;
-  res.fault_list = build_fault_list(nl, true);
+  res.fault_list = cfg.pins ? build_pin_fault_list(nl, *cfg.pins) : build_fault_list(nl, true);
   const FaultList& fl = res.fault_list;
   const std::size_t nf = fl.faults.size();
   res.faults = nf;
@@ -1166,6 +1167,26 @@ AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
     }
   }
   return res;
+}
+
+FaultClasses classify_faults(const Netlist& nl, const AtpgResult& r, const AtpgConfig& cfg,
+                             const std::vector<char>& chain_credit, const std::vector<char>& on_chain) {
+  FaultClasses c;
+  const FaultList& fl = r.fault_list;
+  std::unique_ptr<SatTestGenerator> free_sat;  // no held inputs
+  for (std::size_t i = 0; i < fl.faults.size(); ++i) {
+    const std::size_t w = fl.weight[i];
+    if (r.status[i] == AtpgOutcome::Detected || (i < chain_credit.size() && chain_credit[i])) { c.ds += w; continue; }
+    if (r.status[i] == AtpgOutcome::Aborted) { c.nd += w; continue; }
+    if (cfg.hold.empty()) { c.ud += w; continue; }
+    if (!free_sat) free_sat = std::make_unique<SatTestGenerator>(nl);
+    const auto o = free_sat->generate(fl.faults[i], cfg.sat_conflicts ? cfg.sat_conflicts : 10000).outcome;
+    (o == AtpgOutcome::Redundant ? c.ud : c.au) += w;
+  }
+  c.ud += fl.tied + fl.unused;
+  c.nd += fl.unmodeled;
+  for (GateId f : fl.clock_pins) (f < on_chain.size() && on_chain[f] ? c.di : c.nd) += 2;
+  return c;
 }
 
 void write_patterns(std::ostream& out, const Netlist& nl, const std::vector<TestCube>& patterns) {

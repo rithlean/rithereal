@@ -262,7 +262,7 @@ faults, and its test coverage:
 
 | Class | rith puts here |
 |---|---|
-| DS (detected by simulation) | detected by a capture pattern or by the chain test |
+| DS (detected by simulation) | detected by a capture pattern, the chain test, or while shifting the patterns ([STIL](stil.md)) |
 | DI (detected by implication) | clock pins and clock ports of cells on a traced chain: if one were stuck, shifting would fail |
 | UD (undetectable) | proved redundant with no held input; tie-offs; logic no output or flop sees |
 | AU (ATPG untestable) | proved untestable only with the held inputs (`--tie`, scan enable off in capture): SAT checks each such fault again without them |

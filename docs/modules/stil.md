@@ -90,6 +90,21 @@ differs from the expected value whatever those unknowns are. `rith atpg --stil`
 reports the number and the coverage including them; `--show-chain-left` lists the
 faults neither the patterns nor the chain test detect.
 
+### Shifting real patterns (`stil_detects()`)
+
+Some faults only show while real pattern data shifts. The clearest case is a scan
+enable pin stuck at its capture value on **one** cell: during every shift that cell
+takes its functional D input instead of the scan data. In the flush, D may happen to
+equal the stream, so the chain test misses it; across 126 pattern loads it shows. On
+DC's s5378 this was 27 of the 32 faults where rith and TetraMAX disagreed.
+
+So `rith atpg --stil` then runs `stil_detects()` on the faults still left: the same
+simulation over every cycle of the file (chain test, each pattern's load with its scan
+data, the capture with inputs forced and outputs measured, every unload). While
+shifting, the inputs keep their last forced value, as on a tester. It prints
+`shifting  detects N more`, and those faults are DS in the TetraMAX classes. It costs
+one run of the whole file per 63 faults, so it runs only on what the chain test leaves.
+
 ## Checking it
 
 A STIL file can be internally consistent and still wrong: a cell order reversed, an
@@ -106,7 +121,9 @@ claims is injected into the netlist and the whole file is run again from three
 different power-up states: at least one compare must fail every time. One in three of
 the faults the capture patterns detect is checked the same way. In the two test
 netlists the chain test detects 10 of 16 and 8 of 11 of the faults capture leaves.
-Writing this check found a real gap: with a single flush load, `test_si1` stuck-at-0
+The whole-file credit is checked the same way, on those faults plus every scan
+enable branch: each fault it claims must fail the real file from three power-up
+states, and it must claim everything the chain test does. Writing the first check found a real gap: with a single flush load, `test_si1` stuck-at-0
 on a two-cell chain was never seen, which is why there are two loads.
 
 The netlists: two hand-made chains in Yosys cells (an inversion inside one chain, an

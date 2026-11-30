@@ -25,14 +25,18 @@ A `Netlist` is built in two phases: first you add gates, then `finalize()` freez
 it and computes everything the analyses need.
 
 ```mermaid
-stateDiagram-v2
-  [*] --> Building
-  Building --> Building: get_or_declare / define / add_gate / set_clock / add_output
-  Building --> Finalized: finalize() succeeds
-  Building --> Unusable: finalize() finds an undriven net or a loop
-  Finalized --> Finalized: queries (fanins, fanouts, topo_order, level)
-  Unusable --> [*]
-  Finalized --> [*]
+flowchart TD
+  S(["Start: a reader builds a Netlist"]) --> A[/"read the next statement<br/>from the file"/]
+  A --> B{"statement<br/>found?"}
+  B -->|Yes| C["get_or_declare() each net it names<br/>(placeholder if new)"]
+  C --> D[["define() the gate it drives"]]
+  D --> A
+  B -->|No| F[["finalize()"]]
+  F --> G{"finalize()<br/>succeeded?"}
+  G -->|Yes| H["Netlist is frozen:<br/>queries are allowed"]
+  H --> E(["End"])
+  G -->|No| X["undriven net or loop:<br/>discard the Netlist"]
+  X --> EX(["End: error"])
 ```
 
 Readers can mention a net before the gate that drives it appears in the file
@@ -43,21 +47,23 @@ Readers can mention a net before the gate that drives it appears in the file
 
 ```mermaid
 flowchart TD
-  A(["define(id, type, fanins)"]) --> B{"netlist already<br/>finalized?"}
-  B -->|yes| E1["throw: netlist is finalized"]
-  B -->|no| C{"gate already has<br/>a type?"}
-  C -->|yes| E2["throw: more than one driver"]
-  C -->|no| D{"fan-in count allowed<br/>for this type? (arity)"}
-  D -->|no| E3["throw: wrong number of inputs"]
-  D -->|yes| F{"every fan-in id<br/>exists?"}
-  F -->|no| E4["throw: invalid fanin id"]
-  F -->|yes| G["store type and fan-ins,<br/>append to definition order"]
-  G --> H{"type is Input?"}
-  H -->|yes| I["add to inputs list"]
-  H -->|no| J{"type is Dff?"}
-  I --> K(["done"])
-  J -->|yes| L["add to flops list"] --> K
-  J -->|no| K
+  S(["Start: define(id, type, fanins)"]) --> B{"netlist already<br/>finalized?"}
+  B -->|Yes| E1["throw: netlist is finalized"]
+  B -->|No| C{"gate already<br/>has a type?"}
+  C -->|Yes| E2["throw: more than one driver"]
+  C -->|No| D{"fan-in count allowed<br/>for this type?"}
+  D -->|No| E3["throw: wrong number of inputs"]
+  D -->|Yes| F{"every fan-in<br/>id exists?"}
+  F -->|No| E4["throw: invalid fanin id"]
+  F -->|Yes| G["store type and fan-ins;<br/>append to definition order"]
+  G --> H{"type is<br/>Input?"}
+  H -->|Yes| I["add to inputs list"]
+  H -->|No| J{"type is<br/>Dff?"}
+  J -->|Yes| L["add to flops list"]
+  J -->|No| E(["End"])
+  I --> E
+  L --> E
+  E1 & E2 & E3 & E4 --> EX(["End: error"])
 ```
 
 Allowed fan-in counts (`arity()`): inputs and constants 0; `Buf`, `Not`, `Dff` 1;
@@ -67,22 +73,31 @@ Allowed fan-in counts (`arity()`): inputs and constants 0; `Buf`, `Not`, `Dff` 1
 
 ```mermaid
 flowchart TD
-  A(["finalize()"]) --> B{"already finalized?"}
-  B -->|yes| Z(["return"])
-  B -->|no| C["1. look for Undefined gates"]
-  C --> D{"any undriven nets?"}
-  D -->|yes| E1["throw: N undriven nets, listing up to 5"]
-  D -->|no| F["2. pack fan-ins into one array<br/>with an offset per gate (CSR)"]
-  F --> G["3. count each gate's consumers,<br/>then fill the fan-out array (CSR)"]
-  G --> H["free the temporary per-gate fan-in vectors,<br/>mark finalized"]
-  H --> I["4. levelize: put every source in the queue;<br/>for others, pending = number of fan-ins"]
-  I --> J{"queue has a<br/>gate u?"}
-  J -->|yes| K["for each consumer v of u that is not a source:<br/>level(v) = max(level(v), level(u) + 1);<br/>pending(v) -= 1; if 0, queue v"]
-  K --> J
-  J -->|no| L{"every gate<br/>was queued?"}
-  L -->|no| E2["throw: combinational loop through ...<br/>(gates still pending)"]
-  L -->|yes| M["depth = highest level"]
-  M --> Z
+  S(["Start: finalize()"]) --> B{"already<br/>finalized?"}
+  B -->|Yes| E(["End"])
+  B -->|No| C["look for gates still Undefined"]
+  C --> D{"any undriven<br/>nets?"}
+  D -->|Yes| X1["throw: N undriven nets"]
+  D -->|No| F["pack fan-ins into one array<br/>with an offset per gate (CSR)"]
+  F --> G["count each gate's consumers,<br/>fill the fan-out array (CSR)"]
+  G --> H["mark finalized"]
+  H --> I["queue every source;<br/>for other gates, pending = fan-in count"]
+  I --> J{"queue has a<br/>gate u left?"}
+  J -->|Yes| K["take u; set v = first consumer of u"]
+  K --> K1{"consumer v<br/>left?"}
+  K1 -->|Yes| K2{"v is a<br/>source?"}
+  K2 -->|Yes| K5["v = next consumer"]
+  K2 -->|No| K3["level(v) = max(level(v), level(u) + 1);<br/>pending(v) = pending(v) - 1"]
+  K3 --> K4{"pending(v)<br/>= 0?"}
+  K4 -->|Yes| K6["add v to the queue"] --> K5
+  K4 -->|No| K5
+  K5 --> K1
+  K1 -->|No| J
+  J -->|No| L{"every gate<br/>was queued?"}
+  L -->|No| X2["throw: combinational loop<br/>through the gates still pending"]
+  L -->|Yes| M["depth = highest level"]
+  M --> E
+  X1 & X2 --> EX(["End: error"])
 ```
 
 Step 4 is Kahn's topological sort. Flops count as sources, so the wire from a
@@ -127,14 +142,21 @@ the logic simulator passes real values, the fault simulator passes faulty ones.
 
 ```mermaid
 flowchart TD
-  A(["eval_gate(type, n, in)"]) --> T{"type"}
-  T -->|Const0| R0["all zeros"]
-  T -->|Const1| R1["all ones"]
-  T -->|Buf| RB["in(0)"]
-  T -->|Not| RN["NOT in(0)"]
-  T -->|"And / Nand"| RA["AND of all inputs;<br/>invert for Nand"]
-  T -->|"Or / Nor"| RO["OR of all inputs;<br/>invert for Nor"]
-  T -->|"Xor / Xnor"| RX["XOR of all inputs;<br/>invert for Xnor"]
-  T -->|Mux2| RM["s = in(0); pick in(1) where s is 0,<br/>in(2) where s is 1"]
-  T -->|"Input, Dff, other"| RZ["0 (sources are set by the caller)"]
+  S(["Start: eval_gate(type, n, in)"]) --> T{"gate type?"}
+  T -->|Const0| R0["r = all zeros"]
+  T -->|Const1| R1["r = all ones"]
+  T -->|Buf| RB["r = in(0)"]
+  T -->|Not| RN["r = NOT in(0)"]
+  T -->|Mux2| RM["s = in(0); r takes in(1) where s is 0<br/>and in(2) where s is 1"]
+  T -->|"And, Nand, Or, Nor,<br/>Xor, Xnor"| A0["r = first input; i = 1"]
+  A0 --> A1{"i < n?"}
+  A1 -->|Yes| A2["r = r AND / OR / XOR in(i);<br/>i = i + 1"]
+  A2 --> A1
+  A1 -->|No| A3{"inverting type<br/>(Nand, Nor, Xnor)?"}
+  A3 -->|Yes| A4["r = NOT r"]
+  A3 -->|No| RET
+  A4 --> RET
+  T -->|"Input, Dff, other"| RZ["r = 0 (the caller sets sources)"]
+  R0 & R1 & RB & RN & RM & RZ --> RET[/"return r"/]
+  RET --> E(["End"])
 ```

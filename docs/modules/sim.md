@@ -18,16 +18,19 @@ Two jobs:
 
 ```mermaid
 flowchart TD
-  A(["simulate(nl, pi_words, state_words)"]) --> B{"netlist finalized and<br/>word counts match?"}
-  B -->|no| E["throw NetlistError"]
-  B -->|yes| C["v = one Word per gate, all 0"]
-  C --> D["put pi_words on the inputs<br/>and state_words on the flop outputs"]
-  D --> F["walk gates in topo_order"]
-  F --> G{"gate is Input<br/>or Dff?"}
-  G -->|yes| F
-  G -->|no| H["v[g] = eval_gate(type, fan-in words)"]
-  H --> F
-  F -->|all gates done| I(["return v"])
+  S(["Start: simulate(nl, pi_words, state_words)"]) --> B{"netlist finalized and<br/>word counts match?"}
+  B -->|No| X["throw NetlistError"] --> EX(["End: error"])
+  B -->|Yes| C["v = one Word per gate, all 0"]
+  C --> D["put pi_words on the inputs,<br/>state_words on the flop outputs"]
+  D --> F["g = first gate in topo_order"]
+  F --> L{"gate g<br/>left?"}
+  L -->|Yes| G{"g is Input<br/>or Dff?"}
+  G -->|Yes| N["g = next gate"]
+  G -->|No| H["v[g] = eval_gate(type, fan-in words)"]
+  H --> N
+  N --> L
+  L -->|No| R[/"return v"/]
+  R --> E(["End"])
 ```
 
 Because gates are visited in level order, every fan-in value is ready before the
@@ -38,22 +41,21 @@ flop's **next state**.
 
 ```mermaid
 flowchart TD
-  A(["compare_by_simulation(a, b, blocks, seed)"]) --> B["match b's inputs to a's by name"]
-  B --> C{"an input with fan-out<br/>exists in only one netlist?"}
-  C -->|yes| E1["throw (clock-like inputs with no fan-out are allowed)"]
-  C -->|no| D{"same flop count and every<br/>b flop name found in a?"}
-  D -->|no| E2["throw: flop counts or names differ"]
-  D -->|yes| F{"same outputs by name?"}
-  F -->|no| E3["throw: output only in one netlist"]
-  F -->|yes| G["observation list: every output,<br/>plus every flop's D input (next state)"]
-  G --> H["repeat for each block"]
-  H --> I["random words for a's inputs and flops;<br/>copy them to b's matching inputs and flops<br/>(b-only inputs get their own random words)"]
-  I --> J["va = simulate(a), vb = simulate(b)"]
-  J --> K{"any observation point<br/>differs?"}
-  K -->|yes| L(["not equivalent: report the first mismatch"])
-  K -->|no| M{"more blocks?"}
-  M -->|yes| H
-  M -->|no| N(["equivalent after blocks × 64 patterns"])
+  S(["Start: compare_by_simulation(a, b, options)"]) --> B["match inputs, flops and outputs by name"]
+  B --> C{"names line up?<br/>(tied or ignored ports may<br/>exist in only one)"}
+  C -->|No| X["throw: what exists in only one netlist"] --> EX(["End: error"])
+  C -->|Yes| G["observation list: every output not ignored,<br/>plus every flop's next state"]
+  G --> H["blk = 1"]
+  H --> HL{"blk <= blocks?"}
+  HL -->|Yes| I["random words on a's inputs and flops,<br/>copied to b's matching ones;<br/>tied inputs fixed, others random"]
+  I --> J["va = simulate(a); vb = simulate(b)"]
+  J --> K{"any observation<br/>point differs?"}
+  K -->|Yes| L[/"report: not equivalent,<br/>first mismatch"/]
+  L --> E(["End"])
+  K -->|No| M["blk = blk + 1"]
+  M --> HL
+  HL -->|No| N[/"report: equivalent after<br/>blocks x 64 patterns"/]
+  N --> E
 ```
 
 `EquivalenceOptions` adds two things for comparing scanned netlists. `tie` holds an

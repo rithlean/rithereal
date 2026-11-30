@@ -26,13 +26,19 @@ own [scan insertion](scan.md), Design Compiler, Genus or any other tool.
 
 ```mermaid
 flowchart TD
-  A(["rith atpg x.v --stil p.stil"]) --> T["trace_scan_chains: scan enable (found or --se),<br/>--tie inputs held"]
-  T --> H["ATPG with held inputs:<br/>scan enable off, every --tie value"]
-  H --> W["write_stil_patterns"]
-  W --> C1{"full scan? every flop on a chain,<br/>rising-edge clock from an input port?"}
-  C1 -->|no| E(["error: what is missing"])
-  C1 -->|yes| P["for each pattern: good-machine simulation<br/>(outputs and captured values)"]
-  P --> S(["STIL: Signals, SignalGroups, ScanStructures, Timing,<br/>Procedures, MacroDefs, Pattern"])
+  S(["Start: rith atpg x.v --stil p.stil"]) --> T[["trace_scan_chains: scan enable found or --se,<br/>--tie inputs held"]]
+  T --> H[["run_atpg with held inputs:<br/>scan enable off, every --tie value"]]
+  H --> C1{"full scan: every flop on a chain,<br/>rising-edge clock from an input port?"}
+  C1 -->|No| X["error: what is missing"] --> EX(["End: error"])
+  C1 -->|Yes| P["p = first pattern"]
+  P --> PL{"pattern<br/>left?"}
+  PL -->|Yes| P1["good-machine simulation:<br/>expected outputs and captured values"]
+  P1 --> P2["p = next pattern"] --> PL
+  PL -->|No| W[/"write STIL: Signals, SignalGroups, ScanStructures,<br/>Timing, Procedures, MacroDefs, chain test, patterns"/]
+  W --> CT[["chain_test_detects on the faults ATPG left"]]
+  CT --> SD[["stil_detects on the faults still left"]]
+  SD --> R[/"print coverage with the chain test and shifting"/]
+  R --> E(["End"])
 ```
 
 **Held inputs.** During capture the scan enable must be off, and resets and test-mode

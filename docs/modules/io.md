@@ -23,14 +23,18 @@ Errors in input files are thrown as `ParseError`, whose message is
 
 ```mermaid
 flowchart TD
-  A(["read_netlist_file(path, lib)"]) --> B["open the file"]
-  B --> C{"extension"}
-  C -->|".v .sv .vg"| V["read_verilog(in, path, lib)"]
-  C -->|".bench"| R["read_bench(in, path)"]
-  C -->|other| E["throw: cannot tell the format"]
+  S(["Start: read_netlist_file(path, lib)"]) --> A[/"open the file"/]
+  A --> O{"opened?"}
+  O -->|No| X1["throw: cannot open"]
+  O -->|Yes| C{"file extension?"}
+  C -->|".v .sv .vg"| V[["read_verilog(in, path, lib)"]]
+  C -->|".bench"| R[["read_bench(in, path)"]]
+  C -->|other| X2["throw: cannot tell the format"]
   R --> N["name the netlist after the file<br/>(no folder, no extension)"]
-  V --> Z(["Netlist"])
+  V --> Z[/"return Netlist"/]
   N --> Z
+  Z --> E(["End"])
+  X1 & X2 --> EX(["End: error"])
 ```
 
 `write_netlist_file` does the same choice and calls `write_bench` or
@@ -49,25 +53,33 @@ G5  = DFF(G10)
 
 ```mermaid
 flowchart TD
-  A(["read_bench"]) --> B["read next line"]
-  B -->|end of file| P["for each remembered OUTPUT name:<br/>find its gate or throw 'never driven';<br/>add_output"]
-  P --> F["finalize()"] --> Z(["Netlist"])
-  B --> C["drop '#' comment, trim"]
-  C --> D{"empty?"}
-  D -->|yes| B
-  D -->|no| E{"has '(' and ')'?"}
-  E -->|no| X1["ParseError: expected NAME(...)"]
-  E -->|yes| G{"'=' before '('?"}
-  G -->|"no: INPUT or OUTPUT line"| H{"keyword"}
+  S(["Start: read_bench"]) --> B[/"read next line"/]
+  B --> B1{"line read?<br/>(not end of file)"}
+  B1 -->|Yes| C["drop the '#' comment, trim"]
+  C --> D{"line empty?"}
+  D -->|Yes| B
+  D -->|No| G{"'=' before '('?"}
+  G -->|"No: INPUT / OUTPUT line"| H{"keyword?"}
   H -->|INPUT| I["define the net as an Input"] --> B
-  H -->|OUTPUT| J["remember name and line for later"] --> B
-  H -->|other| X2["ParseError"]
-  G -->|"yes: gate line"| K["lhs = name before '=';<br/>type = word before '('"]
-  K --> L{"known gate type?"}
-  L -->|no| X3["ParseError: unknown gate type"]
-  L -->|yes| M["split arguments on commas;<br/>get_or_declare each one"]
-  M --> N["define(lhs, type, fan-ins)<br/>(a NetlistError becomes a ParseError with the line)"]
-  N --> B
+  H -->|OUTPUT| J["remember the name and line"] --> B
+  H -->|other| X1["ParseError: expected INPUT or OUTPUT"]
+  G -->|"Yes: gate line"| K["lhs = name before '=';<br/>type = word before '('"]
+  K --> L{"known gate<br/>type?"}
+  L -->|No| X2["ParseError: unknown gate type"]
+  L -->|Yes| M["split the arguments on commas;<br/>get_or_declare each one"]
+  M --> N[["define(lhs, type, fan-ins)"]]
+  N --> N1{"define()<br/>threw?"}
+  N1 -->|Yes| X3["ParseError with the line number"]
+  N1 -->|No| B
+  B1 -->|"No: end of file"| P["o = first remembered OUTPUT"]
+  P --> PL{"output o<br/>left?"}
+  PL -->|Yes| Q{"o is driven<br/>by a gate?"}
+  Q -->|No| X4["ParseError: output never driven"]
+  Q -->|Yes| Q1["add_output(o); o = next"] --> PL
+  PL -->|No| F[["finalize()"]]
+  F --> Z[/"return Netlist"/]
+  Z --> E(["End"])
+  X1 & X2 & X3 & X4 --> EX(["End: error"])
 ```
 
 Outputs are resolved at the end because a BENCH file may list `OUTPUT(x)` before
@@ -83,8 +95,11 @@ whose port name differs from the driving net, since BENCH cannot express that.
 into a `Netlist`. All the work is in [design.md](design.md).
 
 ```mermaid
-flowchart LR
-  A["Verilog text"] --> B["read_verilog_design"] --> C["Design"] --> D["elaborate(design, lib)"] --> E["Netlist"]
+flowchart TD
+  S(["Start: read_verilog(in, file, lib)"]) --> A[["read_verilog_design(in): text to Design"]]
+  A --> B[["elaborate(design, lib): Design to gates"]]
+  B --> C[/"return the Netlist"/]
+  C --> E(["End"])
 ```
 
 ## Generic Verilog writer (`write_verilog`)
@@ -95,32 +110,38 @@ three small helper modules that rithereal defines itself: `rith_dff`, `rith_dffn
 
 ```mermaid
 flowchart TD
-  A(["write_verilog(out, nl)"]) --> B["check no output has the same name as an input"]
-  B --> C["note which helpers are needed:<br/>rising or falling flops, muxes;<br/>does any flop lack a clock?"]
-  C --> D{"a flop has no clock?"}
-  D -->|yes| D1["add a 'rith_clk' input<br/>(error if that name is taken)"]
-  D -->|no| E
-  D1 --> E["write module header and port list"]
-  E --> F["declare inputs, outputs and a wire per internal gate"]
-  F --> G["for each gate in definition order"]
-  G --> H{"type"}
-  H -->|Const0 / Const1| H1["assign net = 1'b0 / 1'b1"]
-  H -->|Mux2| H2["rith_mux2 instance"]
-  H -->|Dff| H3["rith_dff or rith_dffn instance"]
-  H -->|other| H4["primitive: and / or / not ... (out, ins)"]
-  H1 & H2 & H3 & H4 --> G
-  G -->|done| I["assign renamed outputs"]
-  I --> J["endmodule, then the helper module bodies used"]
-  J --> Z(["done"])
+  S(["Start: write_verilog(out, nl)"]) --> B{"an output has the<br/>same name as an input?"}
+  B -->|Yes| X1["throw"]
+  B -->|No| C["note which helpers are needed:<br/>rising or falling flops, muxes"]
+  C --> D{"a flop has<br/>no clock?"}
+  D -->|Yes| D0{"name 'rith_clk'<br/>already used?"}
+  D0 -->|Yes| X2["throw: rith_clk is reserved"]
+  D0 -->|No| D1["add a 'rith_clk' input"] --> F
+  D -->|No| F[/"write header, ports, declarations"/]
+  F --> G["g = first gate in definition order"]
+  G --> GL{"gate g left?"}
+  GL -->|Yes| H{"type of g?"}
+  H -->|Input| N
+  H -->|"Const0 / Const1"| H1[/"assign net = 1'b0 / 1'b1"/]
+  H -->|Mux2| H2[/"rith_mux2 instance"/]
+  H -->|Dff| H3[/"rith_dff or rith_dffn instance"/]
+  H -->|other| H4[/"primitive: and / or / not ... (out, ins)"/]
+  H1 & H2 & H3 & H4 --> N["g = next gate"]
+  N --> GL
+  GL -->|No| I[/"assign renamed outputs; endmodule;<br/>bodies of the helper modules used"/]
+  I --> E(["End"])
+  X1 & X2 --> EX(["End: error"])
 ```
 
 ## `verilog_identifier`
 
 ```mermaid
 flowchart TD
-  A(["verilog_identifier(name)"]) --> B{"starts with a letter or '_'<br/>and only letters, digits, '_', '$'?"}
-  B -->|no| E["escaped: backslash + name + space"]
-  B -->|yes| C{"a Verilog keyword?"}
-  C -->|yes| E
-  C -->|no| P["plain name"]
+  S(["Start: verilog_identifier(name)"]) --> B{"starts with a letter or '_'<br/>and only letters, digits, '_', '$'?"}
+  B -->|No| ESC["result = backslash + name + space"]
+  B -->|Yes| C{"a Verilog<br/>keyword?"}
+  C -->|Yes| ESC
+  C -->|No| P["result = name"]
+  ESC & P --> R[/"return result"/]
+  R --> E(["End"])
 ```

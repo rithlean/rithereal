@@ -31,35 +31,42 @@ for other tools.
 
 ```mermaid
 flowchart TD
-  A(["insert_scan(design, lib, cfg)"]) --> E["elaborate the design to a Netlist<br/>(to know flops and clocks)"]
-  E --> S1["1. for each flop instance: find its scan cell<br/>and its clock domain, or exclude it"]
-  S1 --> Q{"any usable flops?"}
-  Q -->|no| W(["warning: no flops can go on a chain"])
-  Q -->|yes| S2["2. decide how many chains each domain gets"]
-  S2 --> S3["3. check port names are free;<br/>create or reuse the scan enable port"]
-  S3 --> S4["4. cut each domain into balanced chains;<br/>swap cells and wire SI, SE, Q"]
-  S4 --> Z(["ScanResult"])
+  S(["Start: insert_scan(design, lib, cfg)"]) --> E1[["elaborate the design to a Netlist<br/>(to know the flops and clocks)"]]
+  E1 --> S1[["Step 1: for each flop instance, find its scan cell<br/>and clock domain, or exclude it"]]
+  S1 --> Q{"any usable<br/>flops?"}
+  Q -->|No| W["add warning: no flops can go on a chain"] --> R
+  Q -->|Yes| S2[["Step 2: decide how many chains each domain gets"]]
+  S2 --> S3["Step 3: check the new port names are free;<br/>create or reuse the scan enable port"]
+  S3 --> S4[["Step 4: cut each domain into balanced chains;<br/>swap cells, wire SI, SE and Q"]]
+  S4 --> R[/"return ScanResult"/]
+  R --> E(["End"])
 ```
 
 ### Step 1: is this flop usable, and which domain is it in?
 
 ```mermaid
 flowchart TD
-  A(["each instance that elaborated to a flop"]) --> B{"cell is in the library?"}
-  B -->|"no (Yosys generic flop)"| X1["exclude: map to a cell library first"]
-  B -->|yes| C["note which outputs this instance actually uses (Q, QN ...)"]
-  C --> D{"seen this cell + outputs before?"}
-  D -->|yes| F["reuse the cached answer"]
-  D -->|no| E["find_scan_equivalent(lib, cell, used outputs);<br/>then find_tap: the output that carries the state"]
-  E --> F
-  F --> G{"scan cell and tap found?"}
-  G -->|no| X2["exclude: no scan equivalent,<br/>or scan cell has no state output"]
-  G -->|yes| H{"clock pin connected?"}
-  H -->|no| X3["exclude: clock not connected"]
-  H -->|yes| I["trace the clock back through Buf and Not gates;<br/>each Not flips the edge"]
-  I --> J{"reached an input port?"}
-  J -->|no| X4["exclude: gated or generated clock"]
-  J -->|yes| K["add to domain (clock port, edge)"]
+  S(["Start: step 1"]) --> A["i = first instance that elaborated to a flop"]
+  A --> L{"instance i<br/>left?"}
+  L -->|No| E(["End"])
+  L -->|Yes| B{"cell is in<br/>the library?"}
+  B -->|"No (Yosys generic flop)"| X1["exclude: map to a cell library first"]
+  B -->|Yes| C["note which outputs this instance uses (Q, QN ...)"]
+  C --> D{"cell + outputs<br/>seen before?"}
+  D -->|Yes| F["reuse the cached answer"]
+  D -->|No| D1[["find_scan_equivalent(lib, cell, used outputs);<br/>find_tap: the output carrying the state"]] --> F
+  F --> G{"scan cell and<br/>tap found?"}
+  G -->|No| X2["exclude: no scan equivalent,<br/>or no output carries the state"]
+  G -->|Yes| H{"clock pin<br/>connected?"}
+  H -->|No| X3["exclude: clock not connected"]
+  H -->|Yes| I["c = clock net"]
+  I --> I1{"c is a Buf<br/>or Not?"}
+  I1 -->|Yes| I2["c = its input; a Not flips the edge"] --> I1
+  I1 -->|No| J{"c is an<br/>input port?"}
+  J -->|No| X4["exclude: gated or generated clock"]
+  J -->|Yes| K["add to domain (clock port, edge)"]
+  X1 & X2 & X3 & X4 & K --> N["i = next instance"]
+  N --> L
 ```
 
 Grouping by clock **and** edge means each chain is clocked by one clock on one edge,
@@ -69,16 +76,19 @@ so chains never need lockup latches.
 
 ```mermaid
 flowchart TD
-  A(["chains per domain, starting at 1 each"]) --> B{"--chains N given?"}
-  B -->|yes| C{"N at least the<br/>number of domains?"}
-  C -->|no| X["error: each domain needs its own chain"]
-  C -->|yes| D["hand out the extra chains one at a time<br/>to the domain whose chains are longest"]
-  D --> E{"ran out of flops to split?"}
-  E -->|yes| W["warning: made fewer chains"]
-  E -->|no| Z(["done"])
-  B -->|no| F{"--max-length L given?"}
-  F -->|yes| G["chains = ceil(flops / L) per domain"] --> Z
-  F -->|no| Z
+  S(["Start: step 2, every domain has 1 chain"]) --> B{"--chains N<br/>given?"}
+  B -->|Yes| C{"N >= number<br/>of domains?"}
+  C -->|No| X["throw: each domain needs its own chain"] --> EX(["End: error"])
+  C -->|Yes| D["extra = N - number of domains"]
+  D --> DL{"extra > 0?"}
+  DL -->|Yes| D1{"a domain with more flops<br/>than chains?"}
+  D1 -->|No| W["warning: made fewer chains"] --> E(["End"])
+  D1 -->|Yes| D2["give one more chain to the domain<br/>whose chains are longest; extra = extra - 1"]
+  D2 --> DL
+  DL -->|No| E
+  B -->|No| F{"--max-length L<br/>given?"}
+  F -->|Yes| G["chains = ceil(flops / L) for each domain"] --> E
+  F -->|No| E
 ```
 
 ### Step 3: ports
@@ -94,20 +104,24 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  A(["for each domain, for each of its chains"]) --> B["length = flops / chains,<br/>plus 1 for the first (flops mod chains) chains"]
-  B --> C["prev = new input port test_si(k)"]
-  C --> D["for each flop in this chain (file order)"]
-  D --> E{"already the scan cell?"}
-  E -->|yes| F["restitch: remember its old scan enable<br/>(if it was an input port, hold it inactive in checks;<br/>if it was logic, warn)"]
-  E -->|no| G["swap the cell type to the scan cell"]
-  F & G --> H["connect SI = prev, SE = test_se (or test_se_n)"]
-  H --> I{"tap output pin connected?"}
-  I -->|no| J["connect it to a fresh net"]
-  I -->|yes| K
-  J --> K["record ScanCell (name, SI pin, out pin, inverting);<br/>prev = tap net"]
-  K --> D
-  D -->|chain done| L["new output port test_so(k) = assign from prev"]
-  L --> A
+  S(["Start: step 4"]) --> A["k = 0; take the first domain and its first chain"]
+  A --> CL{"chain<br/>left?"}
+  CL -->|No| E(["End"])
+  CL -->|Yes| B["k = k + 1; length = flops / chains,<br/>+ 1 for the first (flops mod chains) chains"]
+  B --> C["prev = new input port test_si(k); j = 1"]
+  C --> DL{"j <= length?"}
+  DL -->|Yes| D["f = next flop of the domain (file order)"]
+  D --> F{"already the<br/>scan cell?"}
+  F -->|Yes| F1["restitch: remember its old scan enable<br/>(input port: held inactive in checks;<br/>logic: warning)"]
+  F -->|No| F2["swap the cell type to the scan cell"]
+  F1 & F2 --> H["connect SI = prev,<br/>SE = test_se (or test_se_n)"]
+  H --> I{"tap output pin<br/>connected?"}
+  I -->|No| I1["connect it to a fresh net"] --> K
+  I -->|Yes| K["record the ScanCell; prev = tap net;<br/>j = j + 1"]
+  K --> DL
+  DL -->|No| L["new output port test_so(k) = assign from prev"]
+  L --> M["take the next chain (or the next domain's first)"]
+  M --> CL
 ```
 
 If a cell has no Q and the chain leaves by QN, the cell is marked `inverting`.
@@ -120,17 +134,20 @@ overall.
 
 ```mermaid
 flowchart TD
-  A(["find_scan_pins(cell)"]) --> B{"has an ff group with<br/>a parsable next_state?"}
-  B -->|no| N(["not a scan cell"])
-  B -->|yes| C["SI candidates: pins with signal_type test_scan_in,<br/>else common names SI, SCD, TI, SDI, ..."]
-  C --> D["SE candidates: pins with signal_type test_scan_enable,<br/>else common names SE, SCE, TE, SEN, ..."]
-  D --> E["for each SI, SE pair, for SE active-high then active-low"]
-  E --> F{"with SE active, for every other input and state:<br/>next state = SI?"}
-  F -->|no| E
-  F -->|yes| G{"with SE inactive, flipping SI<br/>never changes the next state?"}
-  G -->|no| E
-  G -->|yes| Y(["ScanPins: si, se, active level"])
-  E -->|no pair works| N
+  S(["Start: find_scan_pins(cell)"]) --> B{"ff group with a<br/>parsable next_state?"}
+  B -->|No| N[/"return: not a scan cell"/]
+  B -->|Yes| C["SI candidates: signal_type test_scan_in,<br/>else names SI, SCD, TI, SDI, ..."]
+  C --> D["SE candidates: signal_type test_scan_enable,<br/>else names SE, SCE, TE, SEN, ..."]
+  D --> F["take the first (SI, SE, level) combination;<br/>level = active high, then active low"]
+  F --> FL{"combination<br/>left?"}
+  FL -->|No| N
+  FL -->|Yes| G{"SE active: next state = SI<br/>for every other input and state?"}
+  G -->|No| NX["next combination"]
+  G -->|Yes| H{"SE inactive: flipping SI<br/>never changes the next state?"}
+  H -->|No| NX
+  H -->|Yes| Y[/"return ScanPins: si, se, level"/]
+  NX --> FL
+  N & Y --> E(["End"])
 ```
 
 The names only suggest candidates; the truth-table test decides. That is how
@@ -140,21 +157,24 @@ active-low scan enables and unusual pin names work.
 
 ```mermaid
 flowchart TD
-  A(["find_scan_equivalent(lib, f, used outputs)"]) --> B{"f itself is a scan cell?"}
-  B -->|yes| Y0(["f, with its own scan pins"])
-  B -->|no| C["for each library cell s, in name order"]
-  C --> D{"s is a flop with scan pins?"}
-  D -->|no| C
-  D -->|yes| E{"s's other inputs (without SI, SE)<br/>are exactly f's inputs?"}
-  E -->|no| C
-  E -->|yes| F{"both have clear / preset,<br/>or both lack them?"}
-  F -->|no| C
-  F -->|yes| G["mission mode: SE inactive, SI = 0"]
-  G --> H{"for every input and state, same:<br/>next state, clock, clear, preset,<br/>and every used output pin's function?"}
-  H -->|no| C
-  H -->|yes| I["edit distance between names;<br/>keep the closest (DFFX1 picks SDFFX1)"]
-  I --> C
-  C -->|done| Z(["best match, or nothing"])
+  S(["Start: find_scan_equivalent(lib, f, used outputs)"]) --> B{"f itself is<br/>a scan cell?"}
+  B -->|Yes| Y0[/"return f with its own scan pins"/]
+  B -->|No| A["best = none; s = first library cell (name order)"]
+  A --> L{"cell s<br/>left?"}
+  L -->|Yes| D{"s is a flop<br/>with scan pins?"}
+  D -->|No| NX["s = next cell"]
+  D -->|Yes| F{"other inputs (without SI, SE)<br/>exactly f's inputs?"}
+  F -->|No| NX
+  F -->|Yes| G{"clear / preset present<br/>on both or on neither?"}
+  G -->|No| NX
+  G -->|Yes| H{"mission mode (SE off, SI = 0):<br/>same next state, clock, clear, preset<br/>and used outputs, for every input and state?"}
+  H -->|No| NX
+  H -->|Yes| I{"name closer to f than best?<br/>(edit distance)"}
+  I -->|Yes| I1["best = s"] --> NX
+  I -->|No| NX
+  NX --> L
+  L -->|No| Z[/"return best (or nothing)"/]
+  Y0 & Z --> E(["End"])
 ```
 
 `find_tap(cell, used)` picks the output pin that carries the state, preferring one the
@@ -168,16 +188,18 @@ flop only has QN connected, and it keeps flop names stable for `rith equiv`.
 
 ```mermaid
 flowchart TD
-  A(["verify_mission_mode"]) --> B["pair flops by instance using flop_of_instance;<br/>every old flop must still exist"]
-  B --> C["observation points: every old output (must still exist)<br/>and every flop's next state"]
-  C --> D["for each block of 64 random patterns"]
-  D --> E["same random values on shared inputs and paired flops;<br/>old scan enables held inactive"]
-  E --> F["after-design only: test_se = 0;<br/>scan-in ports and new flops random (they must not matter)"]
-  F --> G["simulate both"]
-  G --> H{"any observation point differs?"}
-  H -->|yes| X(["fail: mission mode differs at ..."])
-  H -->|no| D
-  D -->|all blocks| OK(["ok"])
+  S(["Start: verify_mission_mode(before, after, result)"]) --> B["pair flops by instance (flop_of_instance)"]
+  B --> B1{"every old flop and<br/>every old output still there?"}
+  B1 -->|No| X[/"return: fail, what is missing"/]
+  B1 -->|Yes| C["observation points: every output,<br/>every flop's next state; blk = 1"]
+  C --> D{"blk <= blocks?"}
+  D -->|Yes| F["same random values on shared inputs and paired flops;<br/>old scan enables held inactive; test_se = 0;<br/>scan-in ports and new flops random"]
+  F --> G[["simulate both netlists"]]
+  G --> H{"any observation<br/>point differs?"}
+  H -->|Yes| XF[/"return: fail, mission mode differs at ..."/]
+  H -->|No| D1["blk = blk + 1"] --> D
+  D -->|No| OK[/"return: ok"/]
+  X & XF & OK --> E(["End"])
 ```
 
 The TPI command reuses this check with the test point enable in place of `test_se`.
@@ -186,18 +208,19 @@ The TPI command reuses this check with the test point enable in place of `test_s
 
 ```mermaid
 flowchart TD
-  A(["verify_shift"]) --> B["for each chain: its scan-in input, scan-out output,<br/>flop order, and the inversion seen before each cell"]
-  B --> C["random start state in every flop"]
-  C --> D["for cycle t = 0 .. longest chain + 2"]
-  D --> E["random values on all inputs, test_se = 1;<br/>remember what went into each scan-in"]
-  E --> F["simulate"]
-  F --> G{"each cell j (once t > j):<br/>holds scan-in from t - 1 - j cycles ago<br/>(inverted if needed)?"}
-  G -->|no| X1(["fail: cell j does not hold the shifted data"])
-  G -->|yes| H{"once t >= length:<br/>scan-out = scan-in from 'length' cycles ago?"}
-  H -->|no| X2(["fail: scan-out does not match"])
-  H -->|yes| I["clock: every flop takes its D value"]
-  I --> D
-  D -->|done| OK(["ok"])
+  S(["Start: verify_shift(after, result)"]) --> B["for each chain: scan-in, scan-out, flop order,<br/>inversion before each cell"]
+  B --> C["random start state in every flop; t = 0"]
+  C --> D{"t <= longest chain + 2?"}
+  D -->|No| OK[/"return: ok"/]
+  D -->|Yes| F["random values on all inputs, test_se = 1;<br/>remember what entered each scan-in"]
+  F --> G[["simulate"]]
+  G --> H{"every cell j (t > j) holds the scan-in<br/>value from t - 1 - j cycles ago?"}
+  H -->|No| X1[/"return: fail, cell j lost the shifted data"/]
+  H -->|Yes| I{"t >= length: scan-out = scan-in<br/>from 'length' cycles ago?"}
+  I -->|No| X2[/"return: fail, scan-out mismatch"/]
+  I -->|Yes| J["clock: every flop takes its D value;<br/>t = t + 1"]
+  J --> D
+  OK & X1 & X2 --> E(["End"])
 ```
 
 Because the other inputs are random every cycle, this also proves the shift path

@@ -36,16 +36,23 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-  A(["lex(text)"]) --> B{"next character"}
-  B -->|newline| B1["count the line"] --> B
-  B -->|space| B
-  B -->|"backslash before newline"| B2["line continuation: skip"] --> B
-  B -->|"/* or //"| B3["skip the comment"] --> B
-  B -->|"double quote"| S["read to the closing quote<br/>(continuations removed) = String"] --> B
-  B -->|"{ } ( ) : ; ,"| Y["one-character Sym"] --> B
-  B -->|word character| W["read a run of word characters = Word<br/>(letters, digits and _ . - + [ ] ! ' * & | ^ / $ < > = @)"] --> B
-  B -->|other| X["ParseError: unexpected character"]
-  B -->|end of text| Z(["tokens + End"])
+  S(["Start: lex(text)"]) --> A["i = 0, line = 1, tokens = empty"]
+  A --> L{"i < length?"}
+  L -->|No| Z[/"return tokens + End token"/]
+  Z --> E(["End"])
+  L -->|Yes| B{"character at i?"}
+  B -->|newline| B1["line = line + 1; i = i + 1"] --> L
+  B -->|"space, or backslash<br/>before newline"| B2["skip it"] --> L
+  B -->|"/* or //"| B3["skip the comment<br/>(count its newlines)"] --> B3a{"comment<br/>closed?"}
+  B3a -->|Yes| L
+  B3a -->|No| X1["ParseError: unterminated comment"]
+  B -->|double quote| S1["read up to the closing quote"] --> S2{"closed?"}
+  S2 -->|Yes| S3["add a String token"] --> L
+  S2 -->|No| X2["ParseError: unterminated string"]
+  B -->|"{ } ( ) : ; ,"| Y["add a one-character Sym token"] --> L
+  B -->|word character| W["read the run of word characters<br/>(letters, digits, _ . - + [ ] ! ' * & | ^ / $ < > = @);<br/>add a Word token"] --> L
+  B -->|other| X3["ParseError: unexpected character"]
+  X1 & X2 & X3 --> EX(["End: error"])
 ```
 
 Function operators such as `!`, `&`, `|` are word characters, so an unquoted
@@ -58,32 +65,38 @@ follows the name:
 
 ```mermaid
 flowchart TD
-  A(["body(group)"]) --> B{"next token"}
-  B -->|"}"| Z(["end of this group"])
-  B -->|end of file| X["ParseError: missing '}'"]
-  B -->|Word name| C{"after the name"}
-  C -->|":"| S["simple attribute: name : value ;<br/>join words until ';' or '}'"] --> B
-  C -->|"("| D["read argument list"]
-  D --> E{"then '{'?"}
-  E -->|yes| G["child group: recurse into body()"] --> B
-  E -->|no| H["complex attribute: name(args);<br/>keep the first argument"] --> B
-  C -->|other| X2["ParseError: expected ':' or '('"]
+  S(["Start: body(group)"]) --> B{"next token?"}
+  B -->|"}"| C["consume it"] --> E(["End: group complete"])
+  B -->|end of file| X1["ParseError: missing '}'"]
+  B -->|not a Word| X2["ParseError: unexpected token"]
+  B -->|Word| N["name = the word"]
+  N --> F{"token after<br/>the name?"}
+  F -->|":"| G["simple attribute: join words up to<br/>';' or '}'; store name = value"] --> B
+  F -->|"("| H["read the argument list"]
+  H --> I{"followed<br/>by '{'?"}
+  I -->|Yes| J[["body(child group)<br/>(recursion)"]] --> K["add the child group"] --> B
+  I -->|No| L["complex attribute name(args);<br/>store the first argument"] --> B
+  F -->|other| X3["ParseError: expected ':' or '('"]
+  X1 & X2 & X3 --> EX(["End: error"])
 ```
 
 ### `make_cell()`
 
 ```mermaid
 flowchart TD
-  A(["make_cell(cell group)"]) --> B["for each child group"]
-  B --> C{"child type"}
-  C -->|pin| P["one LibPin per name in pin(...):<br/>direction, function, signal_type;<br/>signal_type test_scan* marks is_scan"]
-  C -->|ff| F["LibFlop: iq, iqn names,<br/>next_state, clocked_on, clear, preset"]
-  C -->|latch| L["has_latch = true"]
-  C -->|statetable| S["has_statetable = true"]
-  C -->|test_cell| T["is_scan = true;<br/>copy signal_type from its pins<br/>to the cell's pins that lack one"]
-  C -->|other: timing, power ...| B
-  P & F & L & S & T --> B
-  B -->|done| Z(["LibCell"])
+  S(["Start: make_cell(cell group)"]) --> A["cell name = first argument;<br/>sub = first child group"]
+  A --> L{"child group<br/>left?"}
+  L -->|Yes| C{"type of<br/>the child?"}
+  C -->|pin| P["one LibPin per name in pin(...):<br/>direction, function, signal_type;<br/>a test_scan* signal_type sets is_scan"]
+  C -->|ff| F["LibFlop: iq, iqn, next_state,<br/>clocked_on, clear, preset"]
+  C -->|latch| LA["LibLatch: state names,<br/>data_in, enable"]
+  C -->|statetable| ST["has_statetable = true"]
+  C -->|test_cell| T["is_scan = true; copy signal_type<br/>from its pins to the cell's pins"]
+  C -->|"other (timing, power ...)"| NX
+  P & F & LA & ST & T --> NX["sub = next child group"]
+  NX --> L
+  L -->|No| Z[/"return LibCell"/]
+  Z --> E(["End"])
 ```
 
 `merge_into()` joins several libraries (from repeated `--lib` options); a later
@@ -102,17 +115,38 @@ strongest to weakest:
 | 3 | `&`, `*`, or just a space (`A B`) | AND |
 | 4 | `\|`, `+` | OR |
 
+There is one function per strength level; each calls the next stronger one for its
+operands. `parse_or` is shown here; `parse_and` (operators `&`, `*` or nothing between
+two operands) and `parse_xor` (operator `^`) run the same loop.
+
 ```mermaid
 flowchart TD
-  OR["parse_or:<br/>and-term { ('|' or '+') and-term }"] --> AND["parse_and:<br/>xor-term { ('&' or '*' or nothing) xor-term }"]
-  AND --> XOR["parse_xor:<br/>unary { '^' unary }"]
-  XOR --> UN["parse_unary:<br/>'!' unary, or primary followed by any number of '"]
-  UN --> PR["parse_primary"]
-  PR --> Q{"next character"}
-  Q -->|"("| PAR["parse_or, then expect ')'"]
-  Q -->|name| VAR["Var (or Const0 / Const1 for '0' / '1')"]
-  Q -->|other| ERR["error: unexpected character"]
-  PAR -.-> OR
+  S(["Start: parse_or()"]) --> A[["e = parse_and()"]]
+  A --> B{"next character<br/>is '|' or '+'?"}
+  B -->|Yes| C["consume it"]
+  C --> D[["r = parse_and()"]]
+  D --> F["e = Or(e, r)<br/>(flattened: one Or node, many arguments)"]
+  F --> B
+  B -->|No| R[/"return e"/]
+  R --> E(["End"])
+```
+
+The two strongest levels handle NOT, brackets and names:
+
+```mermaid
+flowchart TD
+  S(["Start: parse_unary()"]) --> A{"next character<br/>is '!'?"}
+  A -->|Yes| B["consume it"] --> C[["a = parse_unary()<br/>(recursion)"]] --> D["e = Not(a)"] --> R
+  A -->|No| P{"next character<br/>(parse_primary)?"}
+  P -->|"("| P1["consume it"] --> P2[["e = parse_or()"]] --> P3{"next is ')'?"}
+  P3 -->|No| X["error: missing ')'"] --> EX(["End: error"])
+  P3 -->|Yes| P4["consume it"] --> Q
+  P -->|name or digit| V["e = Var(name);<br/>'0' and '1' become Const0 / Const1"] --> Q
+  P -->|other| X2["error: unexpected character"] --> EX
+  Q{"next character<br/>is an apostrophe?"}
+  Q -->|Yes| Q1["consume it; e = Not(e)"] --> Q
+  Q -->|No| R[/"return e"/]
+  R --> E(["End"])
 ```
 
 `binary()` flattens chains, so `A & B & C` becomes one AND node with three
@@ -133,14 +167,21 @@ like "do these two cells do the same thing?" by trying every combination of inpu
 
 ```mermaid
 flowchart TD
-  A(["find_logic_cell(lib, n_inputs, truth)"]) --> B["for each cell in the library"]
-  B --> C{"combinational, n inputs,<br/>one output with a function?"}
-  C -->|no| B
-  C -->|yes| D["for every input combination m:<br/>does eval(function) equal bit m of truth?"]
-  D -->|all match| E["keep it"] --> B
-  D -->|any differs| B
-  B -->|done| F{"any kept?"}
-  F -->|no| N(["nullptr"])
-  F -->|yes| G["sort: smallest drive first (name has X0, then X1 or _1),<br/>then shorter name, then alphabetical"]
-  G --> H(["first cell, with its input pin order and output pin"])
+  S(["Start: find_logic_cell(lib, n_inputs, truth)"]) --> A["found = empty; c = first cell"]
+  A --> L{"cell c<br/>left?"}
+  L -->|Yes| B{"combinational, n inputs,<br/>one output with a function?"}
+  B -->|No| NX["c = next cell"]
+  B -->|Yes| C["m = 0, match = true"]
+  C --> CL{"m < 2^n and<br/>match?"}
+  CL -->|Yes| D["match = (eval(function, inputs = bits of m)<br/>equals bit m of truth); m = m + 1"]
+  D --> CL
+  CL -->|No| M{"match?"}
+  M -->|Yes| K["add c to found"] --> NX
+  M -->|No| NX
+  NX --> L
+  L -->|No| F{"found<br/>empty?"}
+  F -->|Yes| N[/"return nullptr"/]
+  F -->|No| G["sort: smallest drive first (X0, then X1 or _1),<br/>then shorter name, then alphabetical"]
+  G --> H[/"return the first cell,<br/>its input pin order and output pin"/]
+  N & H --> E(["End"])
 ```

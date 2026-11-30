@@ -36,15 +36,29 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-  A(["build_fault_list(nl, collapse)"]) --> B["count consumers of each net<br/>(fan-outs + primary outputs)"]
-  B --> C["mark live gates: walk backwards from every output<br/>and every flop D input; stop at sources"]
-  C --> D["stem faults: for each gate that is not a constant;<br/>dead gate: count 2 as unused;<br/>live gate: add SA0 and SA1"]
-  D --> E["branch faults: for each input pin whose driver has 2+ consumers<br/>and is not a constant; dead consumer: 2 unused; else add SA0, SA1"]
-  E --> F{"collapse?"}
-  F -->|no| H
-  F -->|yes| G["union-find: join equivalent faults per gate type"]
-  G --> H["one representative per class<br/>(the earliest), weight = class size"]
-  H --> Z(["FaultList: faults, weight, uncollapsed, unused"])
+  S(["Start: build_fault_list(nl, collapse)<br/>or build_pin_fault_list(nl, pins, collapse)"]) --> A0{"netlist<br/>finalized?"}
+  A0 -->|No| X["throw NetlistError"] --> EX(["End: error"])
+  A0 -->|Yes| B["count consumers of each net<br/>(fan-outs + primary outputs)"]
+  B --> C["mark live gates: walk back from every output<br/>and every flop D input, stop at sources"]
+  C --> D["g = first gate"]
+  D --> DL{"gate g<br/>left?"}
+  DL -->|Yes| D1{"constant?"}
+  D1 -->|Yes| DN["g = next gate"]
+  D1 -->|No| D2{"live?"}
+  D2 -->|No| D3["unused = unused + 2"] --> DN
+  D2 -->|Yes| D4["add stem faults g SA0, g SA1"] --> DN
+  DN --> DL
+  DL -->|No| P["for every input pin whose driver has 2+ consumers<br/>and is not a constant: add branch SA0, SA1<br/>(or count 2 unused if the consumer is dead)"]
+  P --> Q{"pins list<br/>given?"}
+  Q -->|"No: every fault counts once"| U
+  Q -->|"Yes: pin fault list"| Q1["weight of every fault = 0; take each pin:<br/>clock pin: kept apart; async pin: unmodeled;<br/>tied pin: tied + one fault at the other value;<br/>else +1 on its branch or stem SA0 and SA1"]
+  Q1 --> U{"collapse?"}
+  U -->|Yes| V["union-find: join equivalent input and output<br/>faults of every gate (table below)"]
+  U -->|No| W
+  V --> W["class weight = sum of its members' weights"]
+  W --> Y["keep one representative per class with weight > 0<br/>(the earliest member)"]
+  Y --> Z[/"return FaultList: faults, weights,<br/>uncollapsed, unused, tied, unmodeled"/]
+  Z --> E(["End"])
 ```
 
 **Live** means some output or flop can see the gate. Faults in dead logic (and on
@@ -103,38 +117,31 @@ The method is **parallel-pattern single-fault propagation (PPSFP)**: for one blo
 64 patterns, simulate the good circuit once, then for each fault simulate only the
 part of the circuit the fault changes.
 
-```mermaid
-sequenceDiagram
-  participant Caller
-  participant FS as FaultSimulator
-  participant Sim as simulate()
-  participant W as worker threads
-  Caller->>FS: simulate_block(pi, state, valid)
-  FS->>Sim: good values for 64 patterns
-  Sim-->>FS: good_ (one word per gate)
-  FS->>FS: list undetected faults (todo)
-  FS->>W: hand out todo in chunks of 256
-  loop each fault in a chunk
-    W->>W: detect_mask(fault) = patterns that see it
-  end
-  W-->>FS: masks
-  FS->>FS: mark detected faults, record first pattern, drop them
-  FS-->>Caller: number newly detected
-```
-
 ### `simulate_block()`
 
 ```mermaid
 flowchart TD
-  A(["simulate_block(pi, state, valid)"]) --> B["good_ = simulate(netlist, pi, state)"]
+  S(["Start: simulate_block(pi, state, valid)"]) --> B[["good_ = simulate(netlist, pi, state)"]]
   B --> C["each worker's faulty copy = good_"]
   C --> D["todo = indices of undetected faults"]
-  D --> E["start min(threads, todo/256 + 1) workers;<br/>each takes the next chunk of 256 from an atomic counter"]
-  E --> F["mask[k] = detect_mask(fault) AND valid"]
-  F --> G["join threads"]
-  G --> H["for each fault with a non-zero mask:<br/>status = Detected;<br/>first pattern = patterns so far + lowest set bit;<br/>add to detected count and weight"]
-  H --> I["patterns += number of valid bits"]
-  I --> Z(["return newly detected"])
+  D --> E1["start min(threads, todo / 256 + 1) workers"]
+  E1 --> W1{"worker: chunk of 256<br/>left in todo?"}
+  W1 -->|Yes| W2["take the next chunk (atomic counter)"]
+  W2 --> W3{"fault k left<br/>in the chunk?"}
+  W3 -->|Yes| W4[["mask[k] = detect_mask(fault k) AND valid"]]
+  W4 --> W5["k = next fault in the chunk"] --> W3
+  W3 -->|No| W1
+  W1 -->|No| G["join the threads"]
+  G --> H["k = first fault in todo"]
+  H --> HL{"fault k<br/>left?"}
+  HL -->|Yes| H1{"mask[k]<br/>non-zero?"}
+  H1 -->|Yes| H2["status = Detected;<br/>first pattern = patterns so far + lowest set bit;<br/>count it and its weight"]
+  H1 -->|No| HN["k = next"]
+  H2 --> HN
+  HN --> HL
+  HL -->|No| I["patterns = patterns + number of valid bits"]
+  I --> R[/"return number newly detected"/]
+  R --> E(["End"])
 ```
 
 Detected faults are not simulated again (fault dropping), so later blocks get faster.
@@ -143,41 +150,44 @@ Detected faults are not simulated again (fault dropping), so later blocks get fa
 
 ```mermaid
 flowchart TD
-  A(["detect_mask(worker, fault)"]) --> B["stuck = all ones for SA1, all zeros for SA0"]
+  S(["Start: detect_mask(worker, fault)"]) --> B["stuck = all ones for SA1, all zeros for SA0"]
   B --> C{"stem fault?"}
-  C -->|yes| D{"good value already<br/>equals stuck in every pattern?"}
-  D -->|yes| N(["0: fault never activated"])
-  D -->|no| P1["propagate(gate, stuck)"]
-  C -->|"no: branch fault on pin p"| E{"gate is a Dff?"}
-  E -->|yes| F(["good value on D XOR stuck:<br/>the D pin is itself observed"])
-  E -->|no| G["re-evaluate the gate with pin p = stuck"]
-  G --> H{"output changed?"}
-  H -->|no| N
-  H -->|yes| P2["propagate(gate, new output)"]
-  P1 & P2 --> R(["mask of patterns where the<br/>difference reaches an output or flop"])
+  C -->|Yes| D{"good value equals<br/>stuck in every pattern?"}
+  D -->|Yes| N["mask = 0: never activated"]
+  D -->|No| P1[["mask = propagate(gate, stuck)"]]
+  C -->|"No: branch on pin p"| F{"gate is<br/>a Dff?"}
+  F -->|Yes| F1["mask = good value on D XOR stuck<br/>(the D pin is observed)"]
+  F -->|No| G["re-evaluate the gate with pin p = stuck"]
+  G --> H{"output<br/>changed?"}
+  H -->|No| N
+  H -->|Yes| P2[["mask = propagate(gate, new output)"]]
+  N & P1 & F1 & P2 --> R[/"return mask"/]
+  R --> E(["End"])
 ```
 
 ### `propagate()`: event-driven, level by level
 
 ```mermaid
 flowchart TD
-  A(["propagate(start, value)"]) --> B["faulty[start] = value; remember it"]
-  B --> C{"start is observed?"}
-  C -->|yes| C1["detected |= value XOR good"]
-  C -->|no| D
-  C1 --> D["queue start's fan-outs that are not sources,<br/>each in the bucket for its level"]
-  D --> E["for each level above start, while gates are queued"]
-  E --> F["take gate h from the bucket"]
-  F --> G["v = eval_gate(h) on faulty values"]
-  G --> H{"v equals good[h]?"}
-  H -->|"yes: the fault effect died here"| F
-  H -->|no| I["faulty[h] = v; remember h"]
-  I --> J{"h observed?"}
-  J -->|yes| J1["detected |= v XOR good[h]"]
-  J -->|no| K
-  J1 --> K["queue h's fan-outs"] --> F
-  E -->|"no more queued"| L["reset every remembered gate to its good value"]
-  L --> Z(["detected"])
+  S(["Start: propagate(start, value)"]) --> B["faulty[start] = value; remember start;<br/>detected = 0"]
+  B --> C{"start<br/>observed?"}
+  C -->|Yes| C1["detected = value XOR good[start]"] --> D
+  C -->|No| D["queue start's fan-outs that are not sources,<br/>each in the bucket of its level"]
+  D --> L0["lvl = level(start) + 1"]
+  L0 --> L{"gates queued and<br/>lvl <= depth?"}
+  L -->|Yes| F{"gate h left in<br/>bucket lvl?"}
+  F -->|Yes| G["take h; v = eval_gate(h) on faulty values"]
+  G --> H{"v equals<br/>good[h]?"}
+  H -->|"Yes: effect died here"| F
+  H -->|No| I["faulty[h] = v; remember h"]
+  I --> J{"h<br/>observed?"}
+  J -->|Yes| J1["detected = detected OR (v XOR good[h])"] --> K
+  J -->|No| K["queue h's fan-outs"]
+  K --> F
+  F -->|No| LN["clear bucket; lvl = lvl + 1"] --> L
+  L -->|No| M["reset every remembered gate to its good value"]
+  M --> R[/"return detected"/]
+  R --> E(["End"])
 ```
 
 "Observed" means a primary output or a flop's D input. Flops are not evaluated as
@@ -189,16 +199,16 @@ writable memory.
 
 ```mermaid
 flowchart TD
-  A(["run_random_patterns(sim, max, seed, patience, fixed)"]) --> B["random generator from seed; quiet = 0"]
-  B --> C{"patterns < max and faults left<br/>and quiet < patience?"}
-  C -->|no| Z(["result: patterns, detected, coverage"])
-  C -->|yes| D["random words for every input and flop"]
-  D --> E["hold 'fixed' inputs at their value<br/>(for example tp_en = 1)"]
-  E --> F["valid = all 64 bits, or fewer for the last block"]
-  F --> G["n = simulate_block"]
+  S(["Start: run_random_patterns(sim, max, seed, patience, fixed)"]) --> B["random generator from seed; quiet = 0"]
+  B --> C{"patterns < max, faults left,<br/>and (patience = 0 or quiet < patience)?"}
+  C -->|Yes| D["random words for every input and flop;<br/>hold 'fixed' inputs at their value"]
+  D --> F["valid = all 64 bits, or fewer for the last block"]
+  F --> G[["n = simulate_block(...)"]]
   G --> H{"n > 0?"}
-  H -->|yes| H1["quiet = 0"] --> C
-  H -->|no| H2["quiet + 1"] --> C
+  H -->|Yes| H1["quiet = 0"] --> C
+  H -->|No| H2["quiet = quiet + 1"] --> C
+  C -->|No| Z[/"return patterns, detected, coverage"/]
+  Z --> E(["End"])
 ```
 
 `patience = 0` means "never stop early". Coverage is reported two ways: over the

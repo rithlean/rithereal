@@ -44,18 +44,21 @@ value follows by simulation. That keeps the search small: at most two choices pe
 
 ```mermaid
 flowchart TD
-  A(["generate(fault)"]) --> S["setup: all sources X,<br/>fault cone, values implied"]
-  S --> D{"D or D' at an output<br/>or flop input?"}
-  D -->|yes| OK(["detected: return the test cube"])
-  D -->|no| O{"objective()<br/>is a test still possible?"}
-  O -->|"yes: (net, value)"| B["backtrace() to an<br/>unassigned input"]
-  B --> AS["assign the input, push the decision,<br/>imply (event-driven 3-valued sim)"]
+  S(["Start: generate(fault)"]) --> A["setup: every source X; fault cone;<br/>apply fixed and held inputs; imply"]
+  A --> D{"D or D' at an output<br/>or flop input?"}
+  D -->|Yes| OK[/"return: detected, with the test cube"/]
+  D -->|No| O[["objective(): is a test still possible?"]]
+  O --> O1{"objective<br/>found?"}
+  O1 -->|"Yes: (net, value)"| B[["backtrace() to an unassigned input"]]
+  B --> AS["assign the input; push the decision;<br/>imply (event-driven 3-valued simulation)"]
   AS --> D
-  O -->|no| BT{"a decision on the stack<br/>not yet flipped?"}
-  BT -->|no| RED(["redundant: every choice tried"])
-  BT -->|"yes, but backtrack limit reached"| AB(["aborted"])
-  BT -->|yes| FL["pop flipped decisions (back to X);<br/>flip the newest one"]
+  O1 -->|No| BT{"a decision on the stack<br/>not yet flipped?"}
+  BT -->|No| RED[/"return: redundant (every choice tried)"/]
+  BT -->|Yes| LIM{"backtrack limit<br/>reached?"}
+  LIM -->|Yes| AB[/"return: aborted"/]
+  LIM -->|No| FL["pop flipped decisions (back to X);<br/>flip the newest one; imply"]
   FL --> D
+  OK & RED & AB --> E(["End"])
 ```
 
 A test is no longer possible (and PODEM backtracks) when:
@@ -72,14 +75,16 @@ tried the fault really is redundant.
 
 ```mermaid
 flowchart TD
-  A(["objective()"]) --> B{"good value at the fault site"}
-  B -->|"= stuck value"| N(["no test possible"])
-  B -->|X| E(["excite: site = NOT stuck"])
-  B -->|"= NOT stuck"| F["D-frontier: gates with an effect<br/>on an input and an open output"]
-  F --> G["keep those with an X-path;<br/>pick the lowest SCOAP CO"]
+  S(["Start: objective()"]) --> B{"good value at<br/>the fault site?"}
+  B -->|"= stuck value"| N[/"return: no test possible"/]
+  B -->|X| EX1[/"return: excite, site = NOT stuck"/]
+  B -->|"= NOT stuck"| F["D-frontier: gates with an effect on an input<br/>and an open output"]
+  F --> G["keep the gates with an X-path to an output"]
   G --> H{"any left?"}
-  H -->|no| N
-  H -->|yes| I(["propagate: set an X side input<br/>to the gate's non-controlling value"])
+  H -->|No| N
+  H -->|Yes| I["pick the one with the lowest SCOAP CO"]
+  I --> J[/"return: propagate, set an X side input<br/>to the gate's non-controlling value"/]
+  N & EX1 & J --> E(["End"])
 ```
 
 Non-controlling values: 1 for AND/NAND, 0 for OR/NOR. For XOR any value passes the
@@ -109,16 +114,25 @@ default); `rith atpg --plain` turns it off for comparison.
 
 ```mermaid
 flowchart TD
-  L(["Podem(nl, learning = true)"]) --> SL["static learning, once:<br/>for each net n and value v, closure(n = v);<br/>keep contrapositives m = !w => n = !v"]
-  F(["generate(fault)"]) --> SU["static unique sensitization:<br/>site = NOT stuck, plus non-controlling side inputs<br/>of every post-dominator of the fault"]
-  SU --> C1{"closure conflicts?"}
-  C1 -->|yes| RED(["redundant, no search needed"])
-  C1 -->|no| LOOP["PODEM loop"]
-  LOOP --> CHK{"a necessary assignment<br/>contradicted by simulation?"}
-  CHK -->|yes| BT["backtrack"]
-  CHK -->|no| DU["dynamic unique sensitization:<br/>common post-dominators of the live D-frontier;<br/>their side inputs; closure"]
-  DU -->|conflict| BT
-  DU -->|ok| OBJ["objective: an open necessary assignment, hardest first;<br/>else the usual frontier objective"]
+  S(["Start: generate(fault) with learning"]) --> L0{"static learning<br/>done for this netlist?"}
+  L0 -->|No| SL["once: for each net n and value v, closure(n = v);<br/>keep contrapositives m = !w => n = !v"] --> SU
+  L0 -->|Yes| SU["static unique sensitization:<br/>site = NOT stuck, plus non-controlling side inputs<br/>of every post-dominator of the fault"]
+  SU --> C1{"closure<br/>conflicts?"}
+  C1 -->|Yes| RED[/"return: redundant, no search needed"/]
+  C1 -->|No| D{"fault effect at an output<br/>or flop input?"}
+  D -->|Yes| OK[/"return: detected"/]
+  D -->|No| CHK{"a necessary assignment<br/>contradicted by simulation?"}
+  CHK -->|Yes| BT[["backtrack (as in plain PODEM)"]]
+  CHK -->|No| DU["dynamic unique sensitization: common post-dominators<br/>of the live D-frontier, their side inputs; closure"]
+  DU --> C2{"conflict?"}
+  C2 -->|Yes| BT
+  C2 -->|No| OBJ["objective: an open necessary assignment, hardest first;<br/>else the usual frontier objective"]
+  OBJ --> AS[["backtrace, assign, imply"]] --> D
+  BT --> BT1{"search<br/>exhausted?"}
+  BT1 -->|"Yes, no limit hit"| RED
+  BT1 -->|"Yes, limit hit"| AB[/"return: aborted"/]
+  BT1 -->|No| D
+  RED & OK & AB --> E(["End"])
 ```
 
 ### The implication engine (`Implicator::closure`)
@@ -162,16 +176,18 @@ watched literals, learned clauses, VSIDS, restarts. No outside library is needed
 
 ```mermaid
 flowchart TD
-  F(["generate(fault, conflict limit)"]) --> C["fault cone: the fault gate and everything it feeds,<br/>up to outputs and flop inputs"]
-  C --> S["good support: everything feeding the cone or the fault site"]
-  S --> G["good machine: a variable per net in the support,<br/>clauses for each gate"]
-  S --> FM["faulty machine: a variable per net in the cone,<br/>the stuck value at the fault"]
-  G & FM --> E["excitation: good value at the site = NOT stuck"]
-  E --> P["path variables d: d at the fault gate;<br/>d(x) means good(x) differs from faulty(x),<br/>and passes on to a fanout unless x is observed"]
-  P --> R{"solve"}
-  R -->|satisfiable| T(["detected: the cube is the model's input values"])
-  R -->|unsatisfiable| RED(["redundant: a proof, not a give-up"])
-  R -->|conflict limit| AB(["aborted"])
+  S(["Start: SatTestGenerator::generate(fault, conflict limit)"]) --> C["fault cone: the fault gate and everything it feeds,<br/>up to outputs and flop inputs"]
+  C --> SP["good support: everything feeding the cone or the site"]
+  SP --> G["good machine: a variable per net in the support,<br/>clauses for each gate"]
+  G --> FM["faulty machine: a variable per net in the cone,<br/>the stuck value at the fault"]
+  FM --> EXC["excitation: good value at the site = NOT stuck;<br/>held inputs as unit clauses"]
+  EXC --> P["path variables d(x): good(x) differs from faulty(x),<br/>passed to a fanout unless x is observed"]
+  P --> R[["CDCL solver"]]
+  R --> Q{"result?"}
+  Q -->|satisfiable| T[/"return: detected, cube = the model's input values"/]
+  Q -->|unsatisfiable| RED[/"return: redundant (a proof)"/]
+  Q -->|conflict limit| AB[/"return: aborted"/]
+  T & RED & AB --> E(["End"])
 ```
 
 Outside the cone the faulty machine equals the good one, so it needs no variables.
@@ -190,19 +206,34 @@ a PODEM pattern and must detect its fault.
 
 ```mermaid
 flowchart TD
-  A(["run_atpg(netlist)"]) --> FL["collapsed fault list"]
-  FL --> R["optional random phase (--random N, off by default):<br/>keep only patterns that first detect a fault"]
-  R --> P["next undetected fault: PODEM"]
-  P --> Q{"outcome"}
-  Q -->|redundant| MR["mark redundant"]
-  Q -->|aborted| MA["leave for SAT"]
-  Q -->|detected| M["dynamic compaction: try up to 200 more undetected faults<br/>with PODEM inside the test's X bits (20 backtracks each);<br/>each success fixes more bits"]
-  M --> X["fill the remaining X with random bits"]
-  X --> SIM["fault-simulate the test (drops other faults too);<br/>every fault it was built for must be detected, else an internal error"]
-  SIM --> P
-  P -->|done| ST["SAT on each fault PODEM aborted and no pattern detected:<br/>redundant (proved), detected (grown the same way), or still aborted"]
-  ST --> C["reverse-order compaction: replay newest first,<br/>keep only patterns that detect something new"]
-  C --> Z(["AtpgResult: patterns, counts, status per fault, errors"])
+  S(["Start: run_atpg(netlist, cfg)"]) --> FL["collapsed fault list"]
+  FL --> R0{"--random N<br/>> 0?"}
+  R0 -->|Yes| R1["random phase: keep patterns that first detect a fault"] --> P0
+  R0 -->|No| P0["f = first undetected fault"]
+  P0 --> PL{"undetected fault<br/>left?"}
+  PL -->|Yes| P[["PODEM on f"]]
+  P --> Q{"outcome?"}
+  Q -->|redundant| MR["mark redundant"] --> PN
+  Q -->|aborted| MA["leave for SAT"] --> PN
+  Q -->|detected| M["dynamic compaction: up to --merge more faults<br/>with PODEM inside the test's X bits"]
+  M --> X["fill the remaining X bits at random"]
+  X --> SIM[["fault-simulate the test (drops every fault it detects)"]]
+  SIM --> CK{"every fault it was<br/>built for detected?"}
+  CK -->|No| ERR["record an internal error"] --> PN
+  CK -->|Yes| PN["f = next undetected fault"]
+  PN --> PL
+  PL -->|No| ST0["a = first fault PODEM aborted<br/>that no pattern has detected"]
+  ST0 --> SL{"aborted fault<br/>left?"}
+  SL -->|Yes| ST[["SAT on a"]]
+  ST --> SQ{"outcome?"}
+  SQ -->|redundant| SR["mark redundant (proved)"]
+  SQ -->|detected| SD["grow and fill the test the same way;<br/>fault-simulate it"]
+  SQ -->|aborted| SA["stays aborted"]
+  SR & SD & SA --> SN["a = next aborted fault"] --> SL
+  SL -->|No| CP{"compaction<br/>on?"}
+  CP -->|Yes| C["reverse-order compaction: replay newest first,<br/>keep only patterns that detect something new"] --> Z
+  CP -->|No| Z[/"return AtpgResult: patterns, counts,<br/>status per fault, errors"/]
+  Z --> E(["End"])
 ```
 
 ## Dynamic compaction

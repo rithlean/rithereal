@@ -98,6 +98,10 @@ flowchart LR
 
 ## How data flows through each command
 
+These are block diagrams: they show which data goes into which function, not the
+order of decisions. The step-by-step flowchart of each command is on
+[The `rith` command](modules/cli.md).
+
 ### `rith stats`, `convert`, `equiv`
 
 ```mermaid
@@ -148,31 +152,25 @@ flowchart TB
 
 ```mermaid
 flowchart TB
-  F["netlist file"] --> Q{"--lib given and<br/>file is Verilog?"}
-  Q -->|yes| DM["Design mode: read Design,<br/>elaborate to Netlist,<br/>allow points only on real nets"]
-  Q -->|no| NM["Netlist mode: read Netlist"]
-  DM & NM --> SEL["select_test_points<br/>greedy COP + fault-sim re-aim"]
+  F["netlist file"] --> DM["Design (Verilog + --lib)<br/>or Netlist (anything else)"]
+  DM --> SEL["select_test_points<br/>greedy COP + fault-sim re-aim"]
   SEL --> COV["random_coverage before and after"]
-  COV --> O{"-o given?"}
-  O -->|no| DONE(["print report"])
-  O -->|"yes, Design mode"| ID["insert_test_points with library cells<br/>then verify_mission_mode with tp_en = 0"]
-  O -->|"yes, Netlist mode"| AP["apply_test_points<br/>then write_netlist_file"]
-  ID --> WV["write_verilog_design"]
+  COV --> REP["printed report"]
+  SEL --> ID["with -o: insert_test_points (Design)<br/>or apply_test_points (Netlist)"]
+  ID --> WV["tp.v / tp.bench"]
 ```
 
 ### `rith atpg`
 
 ```mermaid
 flowchart TB
-  F["netlist file"] --> L["load netlist"]
-  L --> T{"--trace FAULT?"}
-  T -->|yes| TR["Podem::generate with trace on;<br/>print each step"]
-  T -->|no| R["run_atpg: random phase,<br/>PODEM per undetected fault,<br/>SAT for what PODEM aborts,<br/>reverse-order compaction"]
-  R --> P["print counts, coverage, efficiency"]
-  P --> O{"-o given?"}
-  O -->|yes| W["write_patterns"]
-  P --> S{"--stil given?"}
-  S -->|yes| ST["trace_scan_chains (before run_atpg, scan enable held off);<br/>write_stil_patterns"]
+  F["netlist file"] --> N["Netlist"]
+  N --> CH["trace_scan_chains (with --stil)"]
+  N --> R["run_atpg: PODEM, SAT,<br/>dynamic and reverse-order compaction"]
+  CH --> R
+  R --> P["printed counts, coverage, efficiency"]
+  R --> W["write_patterns (-o)"]
+  R --> ST["write_stil_patterns (--stil)"]
 ```
 
 The normal full flow, as the README suggests, chains these commands:

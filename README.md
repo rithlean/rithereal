@@ -147,6 +147,7 @@ build/rith atpg design.bench -o patterns.txt          # PODEM with dynamic compa
 build/rith atpg design.bench --trace "n12 SA0"        # every PODEM step for one fault
 build/rith atpg design.bench --plain                  # plain PODEM, without the SOCRATES additions
 build/rith atpg design.bench --no-sat                 # no SAT stage (--sat-conflicts N sets its limit)
+build/rith atpg design.v --lib cells.lib --faults pins   # faults on cell pins, TetraMAX classes and test coverage
 build/rith --lib cells.lib atpg scanned.v --tie rst_n=1 --stil patterns.stil   # tester patterns
 ```
 
@@ -216,7 +217,7 @@ The "+ SOCRATES" column is what reached SAT, i.e. aborted by PODEM and not detec
 | Simulation | 64-pattern bit-parallel, full-scan view | |
 | Faults | Single stuck-at on stems and fanout branches; equivalence collapsing; faults in unobservable logic counted separately | Transition faults, dominance collapsing |
 | Fault simulation | Parallel-pattern single-fault propagation, event-driven, fault dropping, multi-threaded; checked against brute force | |
-| ATPG | Stuck-at, full scan: random phase, PODEM with SCOAP backtrace and X-path check, SOCRATES static learning and unique sensitization, SAT for aborted faults, redundancy proofs, dynamic and reverse-order compaction, plain-text and STIL patterns (full scan, held inputs, chain test with scan-path fault credit), decision trace | FAN multiple backtrace, falling-edge capture, transition faults, sequential ATPG |
+| ATPG | Stuck-at, full scan: random phase, PODEM with SCOAP backtrace and X-path check, SOCRATES static learning and unique sensitization, SAT for aborted faults, redundancy proofs, dynamic and reverse-order compaction, cell-pin fault lists with TetraMAX-style classes and test coverage, plain-text and STIL patterns (full scan, held inputs, chain test with scan-path fault credit), decision trace | FAN multiple backtrace, falling-edge capture, transition faults, sequential ATPG |
 | Testability | SCOAP CC0/CC1/CO and COP probability/observability, full-scan view | |
 | Test points | Observe, control-0, control-1; greedy COP selection re-aimed by fault simulation; insertion with library cells, mission-mode check | ML-guided selection (Phase 3b), timing-aware placement of points |
 | Scan insertion | Mux-D scan on library cells; function-based scan cell matching; clock-domain and edge grouping; balanced chains; restitching existing scan cells; DEF SCANCHAINS, STIL, Tessent outputs; mission-mode and shift checks | Lockup latches for mixed-clock chains, test-mode control of gated clocks and async set/reset, LSSD and clocked scan, compression |

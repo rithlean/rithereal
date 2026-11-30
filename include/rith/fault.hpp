@@ -30,7 +30,38 @@ struct FaultList {
   std::vector<std::uint32_t> weight;   // number of uncollapsed faults each one stands for
   std::size_t uncollapsed = 0;         // total faults before collapsing
   std::size_t unused = 0;              // left out: faults in logic no output or flop can see
+  // Pin fault lists only (build_pin_fault_list), all counted in faults, not pins:
+  std::size_t tied = 0;                // on a pin held constant by a tie-off: untestable
+  std::size_t unmodeled = 0;           // on a pin the gate model leaves out (async set/reset)
+  std::vector<GateId> clock_pins;      // the flop of each clock pin (two faults each)
 };
+
+// One pin of a library cell, or a port, as the gate model sees it. Commercial
+// tools (TetraMAX, Tessent) put stuck-at faults on cell pins and ports only,
+// not on the nets inside a cell's function; a pin fault list counts the same
+// faults. The fault on the pin is:
+//   - gate's output (pin == kOutputPin) for an output pin, a port, or an input
+//     pin whose value the cell's gates read through one buffer;
+//   - gate's input `pin` for an input pin read by exactly one gate;
+//   - clock_of != kNoGate: the clock pin of that flop (not in the gate model);
+//   - gate == kNoGate otherwise: a pin the model does not use (async set/reset).
+struct CellPin {
+  std::string name;  // "U12/A", or the port name
+  GateId gate = kNoGate;
+  std::int32_t pin = Fault::kOutputPin;
+  GateId clock_of = kNoGate;
+};
+
+// Pins of a netlist with no cell information (.bench): every gate is a cell,
+// with an output pin and one input pin per fanin; ports are pins too.
+std::vector<CellPin> gate_pins(const Netlist& nl);
+
+// Stuck-at faults on the given pins only, two per pin. Collapsing uses the
+// same structural equivalences as build_fault_list, over every net, so a pin
+// fault inside a class of internal faults still collapses; each class's weight
+// is the number of pin faults it holds. Pins on constants count as tied, pins
+// in dead logic as unused, and clock and unmodeled pins are set aside.
+FaultList build_pin_fault_list(const Netlist& nl, const std::vector<CellPin>& pins, bool collapse = true);
 
 // Full-scan view: inputs and flop outputs are controllable, outputs and flop D
 // inputs are observable. Faults on constants are left out, and so are faults in

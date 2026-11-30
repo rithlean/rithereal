@@ -177,6 +177,7 @@ void step_atpg(Session& s, FlowState& st) {
   cfg.hold = a.ties();
   req.show_aborted = a.count("--show-aborted", 0);
   req.show_chain_left = a.has("--show-chain-left");
+  req.pin_faults = pin_faults_option(a);
   if (st.write_files) req.patterns_file = st.path(".pat");
   req.chains.tie = cfg.hold;
   req.chains.polarity = a.text("--se-active", "auto");

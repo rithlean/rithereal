@@ -27,6 +27,7 @@ Netlist load_netlist(Session& s, const std::string& path);
 struct Loaded {
   Netlist nl;
   std::vector<std::string> inst_of;  // per gate: instance name for flops, else empty
+  std::vector<CellPin> cell_pins;    // library cell pins and ports (empty: not a library netlist)
   std::string cell_name(GateId f) const {
     return f < inst_of.size() && !inst_of[f].empty() ? inst_of[f] : nl.gate(f).name;
   }
@@ -79,7 +80,10 @@ struct AtpgRequest {
   bool through_chains = false; // test through the scan chains (scan enable off, chain test) without a STIL file
   std::size_t show_aborted = 0;
   bool show_chain_left = false;
+  bool pin_faults = false;     // --faults pins: faults on cell pins and ports, with TetraMAX-style classes
 };
+// --faults nets|pins (nets is the default).
+bool pin_faults_option(const Args& a);
 struct AtpgRun {
   AtpgResult r;
   bool ok = true;
@@ -87,6 +91,8 @@ struct AtpgRun {
   TraceResult trace;            // the chains, when `chains`
   StilConfig stil;              // how to write the STIL, when `chains`
   double coverage_with_chain_test = 0;  // percent, when `chains`
+  bool has_classes = false;
+  FaultClasses classes;         // TetraMAX-style classes, with --faults pins
 };
 AtpgRun atpg_run(Session& s, const Loaded& l, const AtpgRequest& req, Json& out);
 

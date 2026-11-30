@@ -41,7 +41,12 @@ struct UnionFind {
 
 }  // namespace
 
-FaultList build_fault_list(const Netlist& nl, bool collapse) {
+namespace {
+
+// Builds the fault list. With `pins`, only pin faults count: each fault of the
+// full list gets the number of pins whose fault it is, and classes with none
+// are dropped.
+FaultList build(const Netlist& nl, bool collapse, const std::vector<CellPin>* pins) {
   if (!nl.finalized()) throw NetlistError("build_fault_list() requires finalize()");
   const auto branches = branch_counts(nl);
 
@@ -96,6 +101,32 @@ FaultList build_fault_list(const Netlist& nl, bool collapse) {
   FaultList out;
   out.uncollapsed = all.size();
   out.unused = unused;
+  // How many uncollapsed faults (pin faults, with `pins`) each entry of `all` is.
+  std::vector<std::uint32_t> mult(all.size(), 1);
+  if (pins) {
+    std::fill(mult.begin(), mult.end(), 0);
+    out.uncollapsed = 0;
+    out.unused = 0;
+    for (const CellPin& p : *pins) {
+      if (p.clock_of != kNoGate) { out.clock_pins.push_back(p.clock_of); continue; }
+      if (p.gate == kNoGate) { out.unmodeled += 2; continue; }
+      // The fault is the branch fault if the driver fans out, else the stem.
+      GateId at = p.gate;
+      std::int64_t idx = -1;
+      if (p.pin != Fault::kOutputPin) {
+        const auto pi = static_cast<std::size_t>(p.pin);
+        if (!pin_live(p.gate)) { out.unused += 2; continue; }
+        if (pin_index[p.gate][pi] >= 0) idx = pin_index[p.gate][pi];
+        at = nl.fanins(p.gate)[pi];
+      }
+      if (is_constant(nl.gate(at).type)) { out.tied += 2; continue; }
+      if (idx < 0) idx = stem_index[at];
+      if (idx < 0) { out.unused += 2; continue; }
+      mult[static_cast<std::size_t>(idx)] += 1;
+      mult[static_cast<std::size_t>(idx) + 1] += 1;
+      out.uncollapsed += 2;
+    }
+  }
   UnionFind uf(all.size());
 
   if (collapse) {
@@ -135,16 +166,47 @@ FaultList build_fault_list(const Netlist& nl, bool collapse) {
     }
   }
 
+  std::vector<std::uint32_t> class_weight(all.size(), 0);
+  for (std::size_t i = 0; i < all.size(); ++i) class_weight[uf.find(static_cast<std::uint32_t>(i))] += mult[i];
   std::vector<std::int64_t> rep_slot(all.size(), -1);
   for (std::size_t i = 0; i < all.size(); ++i) {
     const auto r = uf.find(static_cast<std::uint32_t>(i));
+    if (!class_weight[r]) continue;
+    if (!collapse) {  // every pin fault stays on its own
+      if (!mult[i]) continue;
+      out.faults.push_back(all[i]);
+      out.weight.push_back(mult[i]);
+      continue;
+    }
     if (rep_slot[r] < 0) {
       rep_slot[r] = static_cast<std::int64_t>(out.faults.size());
       out.faults.push_back(all[r]);
-      out.weight.push_back(0);
+      out.weight.push_back(class_weight[r]);
     }
-    ++out.weight[static_cast<std::size_t>(rep_slot[r])];
   }
+  return out;
+}
+
+}  // namespace
+
+FaultList build_fault_list(const Netlist& nl, bool collapse) { return build(nl, collapse, nullptr); }
+
+FaultList build_pin_fault_list(const Netlist& nl, const std::vector<CellPin>& pins, bool collapse) {
+  return build(nl, collapse, &pins);
+}
+
+std::vector<CellPin> gate_pins(const Netlist& nl) {
+  std::vector<CellPin> out;
+  for (GateId g = 0; g < nl.size(); ++g) {
+    const GateType t = nl.gate(g).type;
+    if (is_constant(t)) continue;  // a constant is a tie-off, not a cell with pins
+    out.push_back({nl.gate(g).name, g, Fault::kOutputPin, kNoGate});
+    if (t == GateType::Input) continue;
+    const auto fi = nl.fanins(g);
+    for (std::size_t p = 0; p < fi.size(); ++p)
+      out.push_back({nl.gate(g).name + ".in" + std::to_string(p), g, static_cast<std::int32_t>(p), kNoGate});
+  }
+  for (const auto& [name, d] : nl.outputs()) out.push_back({name, d, Fault::kOutputPin, kNoGate});
   return out;
 }
 

@@ -51,6 +51,33 @@ flowchart TD
 nets like clock and reset ports, which feed nothing in the scan view) can never be
 detected, so they are counted separately as `unused` instead of lowering coverage.
 
+## Pin fault lists (`build_pin_fault_list()`, `rith atpg --faults pins`)
+
+Commercial tools (TetraMAX, Tessent) put faults on **cell pins and ports only**. A
+library cell such as `AO22` becomes several gates in rith, and `build_fault_list`
+puts faults on the nets between them too, so rith counted 6,420 faults on DC's s5378
+where TetraMAX counts 5,402. A pin fault list counts the same faults TetraMAX does.
+
+`elaborate` records every cell pin and port as a `CellPin`:
+
+| Pin | Fault site in the gate model |
+|---|---|
+| output pin, port | the stem of its net |
+| input pin the cell's function reads once | that gate's input pin (a branch fault where the net fans out, else the driver's stem) |
+| input pin read more than once (a MUX select, a scan flop's SE) | a buffer `<instance>/<pin>` that `elaborate` adds, so the pin is one fault site |
+| input pin on a constant (tie cell, `1'b0`) | none: counted as **tied** |
+| clock pin, clock port | none: kept in `clock_pins` |
+| async set/reset pin, and a port that only reaches one | none: counted as **unmodeled** |
+
+For a `.bench` netlist, `gate_pins` makes every gate a cell: an output pin, one input
+pin per fanin, and the ports. c17 then has 25 pins and 50 faults.
+
+Collapsing runs over the whole fault list as usual, then each class's weight is the
+number of pin faults in it; classes with none are dropped. So a pin fault that is
+equivalent to an internal fault still collapses with it. The test
+`pin_fault_list_counts_pins` checks on 60 random circuits that the weighted collapsed
+list detects exactly as many pin faults as the uncollapsed one, over every input.
+
 ### Which faults are equivalent
 
 For each gate, an input fault and an output fault that always give the same wrong

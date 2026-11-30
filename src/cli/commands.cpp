@@ -37,6 +37,7 @@ Loaded from_elaboration(const Design& d, Elaboration e) {
   l.inst_of.resize(l.nl.size());
   for (std::size_t i = 0; i < e.flop_of_instance.size(); ++i)
     if (e.flop_of_instance[i] != kNoGate) l.inst_of[e.flop_of_instance[i]] = d.instances[i].name;
+  l.cell_pins = std::move(e.cell_pins);
   return l;
 }
 
@@ -101,7 +102,14 @@ std::vector<OptionSpec> atpg_engine_options() {
       {"--no-sat", "", "skip the SAT fallback", "", false, {}},
       {"--tie", "PORT=0|1", "hold an input at a value in every pattern (reset, test mode)", "", true, {}},
       {"--show-aborted", "N", "list up to N aborted faults", "0", false, {}},
+      {"--faults", "nets|pins", "where faults go: every net, or cell pins and ports only (as TetraMAX counts)", "nets", false, {}},
   };
+}
+
+bool pin_faults_option(const Args& a) {
+  const std::string m = a.text("--faults", "nets");
+  if (m != "nets" && m != "pins") throw UsageError("--faults must be nets or pins, not '" + m + "'");
+  return m == "pins";
 }
 
 namespace {
@@ -595,6 +603,11 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
     if (tr.chains.empty()) throw std::runtime_error("--stil: no scan chains found from scan enable " + tc.se_port);
     cfg.hold[tc.se_port] = !tc.se_active_high;
   }
+  std::vector<CellPin> pins;
+  if (req.pin_faults) {
+    pins = loaded.cell_pins.empty() ? gate_pins(nl) : loaded.cell_pins;
+    cfg.pins = &pins;
+  }
   const auto t0 = std::chrono::steady_clock::now();
   AtpgRun run;
   run.chains = chains;
@@ -603,7 +616,11 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
   const double secs = seconds_since(t0);
   s.print("design        %s (%zu gates, %zu inputs, %zu scan cells)\n", nl.name.c_str(), nl.size(),
           nl.inputs().size(), nl.flops().size());
-  s.print("faults        %zu collapsed, %zu uncollapsed\n", r.faults, r.uncollapsed);
+  if (req.pin_faults)
+    s.print("faults        %zu collapsed, %zu on cell pins and ports (%s)\n", r.faults, r.uncollapsed,
+            loaded.cell_pins.empty() ? "each gate is a cell" : "library cells");
+  else
+    s.print("faults        %zu collapsed, %zu uncollapsed\n", r.faults, r.uncollapsed);
   s.print("detected      %zu\n", r.detected);
   s.print("redundant     %zu (proved untestable)\n", r.redundant);
   if (cfg.sat_conflicts)
@@ -671,7 +688,11 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
     write_text_file(s, req.patterns_file, [&](std::ostream& o) { write_patterns(o, nl, r.patterns); });
     j["patterns_file"] = req.patterns_file;
   }
+  std::vector<char> chain_credit, on_chain;
   if (chains) {
+    on_chain.assign(nl.size(), 0);
+    for (const auto& c : tr.chains)
+      for (const auto& cell : c.cells) on_chain[cell.flop] = 1;
     StilConfig sc;
     sc.se_port = tc.se_port;
     sc.se_active_high = tc.se_active_high;
@@ -705,8 +726,9 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
       }
     const auto credit = chain_test_detects(nl, tr, sc, left);
     std::size_t n = 0, w = 0;
+    chain_credit.assign(r.faults, 0);
     for (std::size_t k = 0; k < left.size(); ++k)
-      if (credit[k]) ++n, w += r.fault_list.weight[idx[k]];
+      if (credit[k]) ++n, w += r.fault_list.weight[idx[k]], chain_credit[idx[k]] = 1;
     const double cov = 100.0 * static_cast<double>(r.detected_uncollapsed + w) / static_cast<double>(r.uncollapsed);
     s.print("chain test    detects %zu of the %zu faults capture patterns do not (scan paths)\n", n, left.size());
     s.print("coverage      %.2f%% fault coverage with the chain test (uncollapsed)\n", cov);
@@ -725,6 +747,32 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
     run.stil = std::move(sc);
     run.coverage_with_chain_test = cov;
   }
+  if (req.pin_faults) {
+    const FaultClasses c = classify_faults(nl, r, cfg, chain_credit, on_chain);
+    s.print("classes       DS %zu, DI %zu, UD %zu, AU %zu, ND %zu (TetraMAX classes, %zu faults)\n", c.ds, c.di,
+            c.ud, c.au, c.nd, c.total());
+    s.print("test coverage %.2f%% (DS + DI over all but UD), fault coverage %.2f%%\n", 100 * c.test_coverage(),
+            100 * c.fault_coverage());
+    const auto& fl = r.fault_list;
+    if (fl.tied || fl.unused || fl.unmodeled)
+      s.print("              of these: %zu tied off, %zu in unobservable logic (UD); %zu on pins not modeled (ND)\n",
+              fl.tied, fl.unused, fl.unmodeled);
+    Json& jc = j["fault_classes"];
+    jc["DS"] = c.ds;
+    jc["DI"] = c.di;
+    jc["UD"] = c.ud;
+    jc["AU"] = c.au;
+    jc["ND"] = c.nd;
+    jc["total"] = c.total();
+    jc["test_coverage_pct"] = 100 * c.test_coverage();
+    jc["fault_coverage_pct"] = 100 * c.fault_coverage();
+    jc["tied"] = fl.tied;
+    jc["unused"] = fl.unused;
+    jc["unmodeled"] = fl.unmodeled;
+    run.has_classes = true;
+    run.classes = c;
+  }
+  j["fault_model"] = req.pin_faults ? "pins" : "nets";
   return run;
 }
 
@@ -767,6 +815,7 @@ int cmd_atpg(Session& s, const Args& a) {
   req.chains = chain_search(a);
   req.show_aborted = a.count("--show-aborted", 0);
   req.show_chain_left = a.has("--show-chain-left");
+  req.pin_faults = pin_faults_option(a);
   return atpg_run(s, loaded, req, s.result()).ok ? 0 : 1;
 }
 

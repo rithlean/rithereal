@@ -481,8 +481,11 @@ class Elaborator {
     for (const auto& p : d_.ports)
       if (p.dir == PortDir::Input)
         for (const auto& b : d_.port_bits(p)) {
-          try { nl_.define(nl_.get_or_declare(b), GateType::Input); }
-          catch (const NetlistError& e) { throw ParseError(file_, 0, e.what()); }
+          try {
+            const GateId id = nl_.get_or_declare(b);
+            nl_.define(id, GateType::Input);
+            pins_.push_back({b, id, Fault::kOutputPin, kNoGate});
+          } catch (const NetlistError& e) { throw ParseError(file_, 0, e.what()); }
         }
     for (const auto& [is_assign, i] : d_.order()) {
       if (is_assign) assign(d_.assigns[i]);
@@ -494,6 +497,7 @@ class Elaborator {
           const GateId g = nl_.find(b);
           if (g == kNoGate) throw ParseError(file_, 0, "output '" + b + "' is never driven");
           nl_.add_output(b, g);
+          pins_.push_back({b, g, Fault::kOutputPin, kNoGate});
         }
     if (async_ignored_)
       nl_.warnings.push_back(std::to_string(async_ignored_) +
@@ -506,7 +510,18 @@ class Elaborator {
     } catch (const NetlistError& e) {
       throw ParseError(file_, 0, e.what());
     }
-    return {std::move(nl_), std::move(flop_of_)};
+    // A port net that only clocks flops, or only reaches pins the model leaves
+    // out (async set/reset), shares their fault class.
+    std::vector<GateId> clocks(nl_.size(), kNoGate);
+    for (GateId f : nl_.flops())
+      if (nl_.gate(f).clock != kNoGate) clocks[nl_.gate(f).clock] = f;
+    for (CellPin& p : pins_) {
+      if (p.gate == kNoGate || p.pin != Fault::kOutputPin || nl_.gate(p.gate).type != GateType::Input) continue;
+      if (!nl_.fanouts(p.gate).empty()) continue;
+      if (clocks[p.gate] != kNoGate) { p.clock_of = clocks[p.gate]; p.gate = kNoGate; }
+      else if (unmodeled_nets_.count(p.gate)) p.gate = kNoGate;
+    }
+    return {std::move(nl_), std::move(flop_of_), std::move(pins_)};
   }
 
  private:
@@ -526,6 +541,34 @@ class Elaborator {
   void drive(GateId out, GateType type, std::vector<GateId> fanins) {
     try { nl_.define(out, type, std::move(fanins)); }
     catch (const NetlistError& e) { fail(e.what()); }
+    created_.push_back(out);
+  }
+
+  // Where the cell's gates read net `src`: (gate, fanin index) among the gates
+  // this instance created.
+  std::vector<std::pair<GateId, std::int32_t>> uses_of(GateId src) const {
+    std::vector<std::pair<GateId, std::int32_t>> u;
+    for (GateId x : created_) {
+      const auto fi = nl_.fanins(x);
+      for (std::size_t k = 0; k < fi.size(); ++k)
+        if (fi[k] == src) u.emplace_back(x, static_cast<std::int32_t>(k));
+    }
+    return u;
+  }
+
+  // Pins of a built-in cell or primitive: each gate input fed from outside the
+  // instance, each output that is a design net, and a flop's clock.
+  void generic_pins(const std::string& inst_name) {
+    std::vector<char> mine(nl_.size(), 0);
+    for (GateId x : created_) if (x < mine.size()) mine[x] = 1;
+    for (GateId x : created_) {
+      const auto fi = nl_.fanins(x);
+      for (std::size_t k = 0; k < fi.size(); ++k)
+        if (fi[k] >= mine.size() || !mine[fi[k]])
+          pins_.push_back({inst_name + "/in" + std::to_string(k), x, static_cast<std::int32_t>(k), kNoGate});
+      if (d_.find_net(nl_.gate(x).name) != kNoNet) pins_.push_back({inst_name + "/out", x, Fault::kOutputPin, kNoGate});
+      if (nl_.gate(x).type == GateType::Dff) pins_.push_back({inst_name + "/C", kNoGate, Fault::kOutputPin, x});
+    }
   }
 
   void assign(const Assign& a) {
@@ -540,6 +583,13 @@ class Elaborator {
   }
 
   void instance(const Instance& inst, std::size_t idx) {
+    created_.clear();
+    const bool lib_cell = !inst.positional && lib_ && lib_->find(inst.type);
+    instance_gates(inst, idx);
+    if (!lib_cell) generic_pins(inst.name.empty() ? nl_.gate(created_.empty() ? 0 : created_[0]).name : inst.name);
+  }
+
+  void instance_gates(const Instance& inst, std::size_t idx) {
     line_ = inst.line;
     if (inst.positional) {
       auto it = kPrimitives.find(inst.type);
@@ -628,6 +678,21 @@ class Elaborator {
       catch (const std::exception& ex) { fail("cell '" + lc.name + "': " + ex.what()); }
     };
 
+    // How often the functions to be built read each variable. An input pin read
+    // more than once gets a buffer, so its fault is one site.
+    std::map<std::string, int> reads;
+    std::function<void(const LibExpr&)> count = [&](const LibExpr& e) {
+      if (e.op == LibExpr::Op::Var) ++reads[e.var];
+      for (const auto& x : e.args) count(x);
+    };
+    if (latch) count(parse_fn(latch->data_in));
+    if (ff && !ff->next_state.empty()) count(parse_fn(ff->next_state));
+    for (const auto& p : lc.pins)
+      if (p.dir == LibPin::Dir::Output && !p.function.empty() && inst.net_on(p.name) != kNoNet &&
+          !(ff && trim_copy(p.function) == ff->iq))
+        count(parse_fn(p.function));
+    std::map<std::string, GateId> pin_buf;
+
     std::function<GateId(const LibExpr&, GateId)> build = [&](const LibExpr& e, GateId out) -> GateId {
       auto place = [&](GateType t, std::vector<GateId> fi) {
         const GateId gid = out != kNoGate ? out : fresh();
@@ -664,6 +729,14 @@ class Elaborator {
             if (n == kNoNet)
               fail("instance '" + name + "' of '" + lc.name + "' has no connection on input " + e.var);
             src = g(n);
+            if (reads[e.var] > 1 && !is_constant(n)) {
+              auto [it, fresh_pin] = pin_buf.try_emplace(e.var, kNoGate);
+              if (fresh_pin) {
+                it->second = nl_.get_or_declare(name + "/" + e.var);
+                drive(it->second, GateType::Buf, {src});
+              }
+              src = it->second;
+            }
           }
           return out == kNoGate ? src : place(GateType::Buf, {src});
         }
@@ -717,6 +790,34 @@ class Elaborator {
       if (o == flop) continue;  // Q pin already is the flop
       build(parse_fn(p.function), o);
     }
+    // The cell's pins, for a pin fault list.
+    std::string clock_pin;
+    if (ff) {
+      const LibExpr clk = parse_fn(ff->clocked_on);
+      clock_pin = clk.op == LibExpr::Op::Not ? clk.args[0].var : clk.var;
+    }
+    for (const auto& p : lc.pins) {
+      const NetId n = inst.net_on(p.name);
+      if (n == kNoNet) continue;
+      const std::string pn = name + "/" + p.name;
+      if (p.dir == LibPin::Dir::Output) {
+        if (!p.function.empty()) pins_.push_back({pn, g(n), Fault::kOutputPin, kNoGate});
+        continue;
+      }
+      if (is_constant(n)) { pins_.push_back({pn, g(n), Fault::kOutputPin, kNoGate}); continue; }
+      if (auto it = pin_buf.find(p.name); it != pin_buf.end()) {
+        pins_.push_back({pn, it->second, Fault::kOutputPin, kNoGate});
+        continue;
+      }
+      const auto u = uses_of(g(n));
+      if (u.size() == 1) pins_.push_back({pn, u[0].first, u[0].second, kNoGate});
+      else if (u.size() > 1) pins_.push_back({pn, g(n), Fault::kOutputPin, kNoGate});  // two pins on one net
+      else if (ff && p.name == clock_pin) pins_.push_back({pn, kNoGate, Fault::kOutputPin, flop});
+      else {  // not in the model
+        pins_.push_back({pn, kNoGate, Fault::kOutputPin, kNoGate});
+        unmodeled_nets_.insert(g(n));
+      }
+    }
   }
 
   const Design& d_;
@@ -725,6 +826,9 @@ class Elaborator {
   int line_ = 0;
   Netlist nl_;
   std::vector<GateId> flop_of_;
+  std::vector<CellPin> pins_;
+  std::vector<GateId> created_;  // gates the current instance made
+  std::set<GateId> unmodeled_nets_;
   std::size_t async_ignored_ = 0;
   std::size_t latches_ = 0;
 };

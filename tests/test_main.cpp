@@ -1165,6 +1165,109 @@ TEST(dynamic_compaction_keeps_coverage) {
   CHECK(r.errors.empty() && r.merged > 0 && r.detected == r.faults);
 }
 
+// Detected uncollapsed faults over every source assignment (n small), using
+// each collapsed fault's weight.
+static std::size_t exhaustive_detected_weight(const rith::Netlist& nl, const rith::FaultList& fl) {
+  const std::size_t pis = nl.inputs().size(), nfl = nl.flops().size(), n = pis + nfl;
+  rith::FaultSimulator sim(nl, fl, 1);
+  for (std::uint64_t base = 0; base < (std::uint64_t{1} << n); base += 64) {
+    std::vector<rith::Word> pi(pis, 0), st(nfl, 0);
+    for (std::uint64_t k = 0; k < 64 && base + k < (std::uint64_t{1} << n); ++k)
+      for (std::size_t i = 0; i < n; ++i)
+        if ((base + k) >> i & 1) (i < pis ? pi[i] : st[i - pis]) |= rith::Word{1} << k;
+    const std::uint64_t left = (std::uint64_t{1} << n) - base;
+    sim.simulate_block(pi, st, left >= 64 ? rith::kAllOnes : (rith::Word{1} << left) - 1);
+  }
+  return sim.detected_weight();
+}
+
+TEST(pin_fault_list_counts_pins) {
+  // c17: 5 input ports, 6 NAND2 cells (an output and two input pins each),
+  // 2 output ports: 25 pins, 50 faults.
+  const auto c17 = load("c17.bench");
+  const auto fl = rith::build_pin_fault_list(c17, rith::gate_pins(c17), false);
+  CHECK(fl.uncollapsed == 50 && fl.faults.size() <= 50);
+  std::size_t sum = 0;
+  for (auto w : fl.weight) sum += w;
+  CHECK(sum == 50);
+  // Collapsing is sound: the weighted collapsed list detects exactly as many
+  // pin faults as the uncollapsed one, over every input assignment.
+  for (std::uint64_t seed = 1; seed <= 60; ++seed) {
+    const auto nl = small_random_netlist(4 + seed % 6, 20 + seed % 40, seed % 4, seed);
+    const auto pins = rith::gate_pins(nl);
+    const auto all = rith::build_pin_fault_list(nl, pins, false);
+    const auto col = rith::build_pin_fault_list(nl, pins, true);
+    std::size_t wsum = 0;
+    for (auto w : col.weight) wsum += w;
+    const bool ok = col.uncollapsed == all.uncollapsed && wsum == col.uncollapsed && col.faults.size() <= all.faults.size() &&
+                    exhaustive_detected_weight(nl, all) == exhaustive_detected_weight(nl, col) &&
+                    col.tied == all.tied && col.unused == all.unused;
+    CHECK(ok);
+    if (!ok) {
+      std::cerr << "  seed " << seed << ": " << all.uncollapsed << " pin faults, collapsed weight " << wsum << "\n";
+      return;
+    }
+  }
+}
+
+TEST(library_cell_pins) {
+  // Every pin of every cell (and every port) appears once; pins the function
+  // reads twice get a buffer; clocks, async resets and tie-offs are set aside.
+  const auto lib = tiny_lib();
+  auto d = design_file("dc_style.v");
+  rith::insert_scan(d, lib);
+  const auto e = rith::elaborate(d, &lib);
+  const auto& nl = e.netlist;
+  std::map<std::string, rith::CellPin> by_name;
+  for (const auto& p : e.cell_pins) CHECK(by_name.emplace(p.name, p).second);
+  std::size_t expected = 0;
+  for (const auto& inst : d.instances)
+    for (const auto& c : inst.conns) expected += c.net != rith::kNoNet;
+  for (const auto& p : d.ports) expected += d.port_bits(p).size();
+  CHECK(e.cell_pins.size() == expected);
+  // MUX2 Z = (S & B) | (A & !S): S is read twice, so it has a buffer.
+  const auto& s = by_name.at("U6/S");
+  CHECK(s.gate != rith::kNoGate && nl.gate(s.gate).type == rith::GateType::Buf && nl.gate(s.gate).name == "U6/S");
+  CHECK(nl.find("U6/A") == rith::kNoGate);  // read once: no buffer
+  CHECK(by_name.at("U6/A").gate != rith::kNoGate && by_name.at("U6/A").pin >= 0);
+  CHECK(by_name.at("cnt_reg[1]/CK").clock_of != rith::kNoGate);
+  CHECK(by_name.at("cnt_reg[1]/RN").gate == rith::kNoGate && by_name.at("cnt_reg[1]/RN").clock_of == rith::kNoGate);
+  CHECK(by_name.at("clk").clock_of != rith::kNoGate);
+  // B of U6 is tied to logic 1 through a tie cell.
+  const auto fl = rith::build_pin_fault_list(nl, e.cell_pins);
+  CHECK(fl.tied >= 2 && fl.unmodeled >= 2 && fl.clock_pins.size() >= 3);
+  // Pin faults on a scan flop's SE and SI pins exist and are single sites.
+  CHECK(by_name.at("cnt_reg[0]/SE").gate != rith::kNoGate);
+  // The flow on the pin list: every reported detection is real.
+  rith::AtpgConfig cfg;
+  cfg.pins = &e.cell_pins;
+  cfg.hold = {{"rst_n", true}};
+  const auto r = rith::run_atpg(nl, cfg);
+  CHECK(r.errors.empty() && r.aborted == 0 && r.uncollapsed == fl.uncollapsed);
+  std::vector<char> on_chain(nl.size(), 1);
+  const auto c = rith::classify_faults(nl, r, cfg, {}, on_chain);
+  CHECK(c.total() == fl.uncollapsed + fl.tied + fl.unused + fl.unmodeled + 2 * fl.clock_pins.size());
+  CHECK(c.di == 2 * fl.clock_pins.size() && c.nd == fl.unmodeled);
+}
+
+TEST(fault_classes_split_redundant_and_held) {
+  // y = a OR (a AND b): faults proved redundant with no held input are UD.
+  // z = c AND d with c held at 0: d's faults are untestable only because of
+  // the hold, so they are AU, and they stay in the test coverage denominator.
+  const auto nl = bench_str("INPUT(a)\nINPUT(b)\nINPUT(c)\nINPUT(d)\nOUTPUT(y)\nOUTPUT(z)\nt = AND(a, b)\ny = OR(a, t)\nz = AND(c, d)\n");
+  const auto pins = rith::gate_pins(nl);
+  rith::AtpgConfig cfg;
+  cfg.pins = &pins;
+  const auto free_run = rith::run_atpg(nl, cfg);
+  const auto f = rith::classify_faults(nl, free_run, cfg);
+  CHECK(f.au == 0 && f.ud > 0 && f.nd == 0 && f.ds + f.ud == f.total());
+  cfg.hold = {{"c", false}};
+  const auto held = rith::run_atpg(nl, cfg);
+  const auto h = rith::classify_faults(nl, held, cfg);
+  CHECK(h.ud == f.ud && h.au > 0 && h.total() == f.total());
+  CHECK(h.test_coverage() < 1.0 && f.test_coverage() == 1.0);
+}
+
 TEST(learned_implications_are_true) {
   check_learned_implications(load("c17.bench"), "c17");
   check_learned_implications(load("s27.bench"), "s27");
@@ -1867,6 +1970,14 @@ TEST(cli_usage_errors_are_clear) {
   CHECK(cli({}).code == 2);
   CHECK(cli({"--frobnicate"}).code == 2);
   CHECK(cli({"--var", "a=1", "stats", c17}).code == 2);  // --var is for scripts
+  r = cli({"atpg", c17, "--faults", "cells"});
+  CHECK(r.code == 2 && has(r.err, "--faults must be nets or pins"));
+}
+
+TEST(cli_atpg_pin_faults) {
+  const auto r = cli({"atpg", kData + "/c17.bench", "--faults", "pins"});
+  CHECK(r.code == 0 && has(r.out, "50 on cell pins and ports") && has(r.out, "classes       DS 50, DI 0, UD 0, AU 0, ND 0") &&
+        has(r.out, "test coverage 100.00%"));
 }
 
 TEST(cli_help_covers_every_command_and_option) {

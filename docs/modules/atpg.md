@@ -255,6 +255,34 @@ very large designs (`--random 4096`).
 proved-redundant faults over all faults: it says how much of the work ATPG finished.
 Both are reported on uncollapsed faults.
 
+## Fault classes as TetraMAX reports them (`classify_faults`)
+
+With `--faults pins`, `rith atpg` also prints TetraMAX's classes, in uncollapsed
+faults, and its test coverage:
+
+| Class | rith puts here |
+|---|---|
+| DS (detected by simulation) | detected by a capture pattern or by the chain test |
+| DI (detected by implication) | clock pins and clock ports of cells on a traced chain: if one were stuck, shifting would fail |
+| UD (undetectable) | proved redundant with no held input; tie-offs; logic no output or flop sees |
+| AU (ATPG untestable) | proved untestable only with the held inputs (`--tie`, scan enable off in capture): SAT checks each such fault again without them |
+| ND (not detected) | aborted; pins the model leaves out (async set/reset) |
+
+**Test coverage** is (DS + DI) / (all − UD), TetraMAX's default (no credit for AU or
+partly detected faults). **Fault coverage** is (DS + DI) / all.
+
+```
+faults        4603 collapsed, 14866 on cell pins and ports (each gate is a cell)
+classes       DS 14682, DI 0, UD 184, AU 0, ND 0 (TetraMAX classes, 14866 faults)
+test coverage 100.00% (DS + DI over all but UD), fault coverage 98.76%
+```
+
+How close this is to TetraMAX: the classes are the same idea, not the same algorithm.
+TetraMAX finds some UD faults structurally (tied, blocked) and others by ATPG, and
+decides AU with its own constraint handling; rith decides by proof (PODEM or SAT) with
+and without the held inputs. Async set/reset pins are not in rith's model, so their
+faults are ND here while TetraMAX can detect some of them.
+
 ## Held inputs
 
 `AtpgConfig::hold` (`rith atpg --tie NAME=0|1`) fixes inputs at a value in every
@@ -287,6 +315,8 @@ encoding (no excitation, half of the difference clause, half of the MUX, no
 observation stop): each one makes it fail.
 
 ## Known limits
+
+- With `--faults pins`, faults on async set/reset pins are ND (not modeled).
 
 - Merging is greedy: it picks extra faults in fault-list order. Smarter choices (faults
   near the bits already set, or faults that conflict with few others) can save more

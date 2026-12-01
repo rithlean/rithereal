@@ -2,6 +2,7 @@
 #include "rith/stil.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <ostream>
 #include <set>
 #include <stdexcept>
@@ -624,14 +625,27 @@ std::vector<char> stil_detects(const Netlist& nl, const TraceResult& tr, const S
     return ((*p)[pis + flop_pos[cell.flop]] == 1) != cell.inverted;
   };
 
-  for (std::size_t lo = 0; lo < faults.size(); lo += 63) {
-    const std::size_t nf = std::min<std::size_t>(63, faults.size() - lo);
+  // One simulation of the whole file with lanes[k] in lane k (at most 63; lane
+  // 63 is the good machine); returns the lanes some compare tells apart. After
+  // the first load, x_flops (if given) gets the flops unknown in a lane that
+  // matters (lane 0, or the first 2^|split| lanes); then, with `split` (every
+  // lane holds the same fault), the flops in *split that are unknown take every
+  // combination of values across the lanes, lane j giving the t-th one bit t
+  // of j. Whatever the real state is at that point, one lane has it or a state
+  // it covers, the other flops staying unknown.
+  constexpr std::size_t kMaxSplit = 5;  // 2^5 lanes, the good machine in lane 63
+  // It stops early once every lane in `want` is told apart (want != 0), or at
+  // that first load with `to_checkpoint`; x_lanes (if given) gets the lanes with
+  // an unknown flop there.
+  auto run = [&](const std::vector<Fault>& lanes, const std::vector<std::size_t>* split,
+                 std::vector<std::size_t>* x_flops, Word want, bool to_checkpoint, Word* x_lanes) -> Word {
+    const std::size_t nf = lanes.size();
     const Word good_lane = Word{1} << 63;
     std::vector<Word> s0(N, 0), s1(N, 0);
     struct PinFault { GateId g; std::uint32_t pin; Word sa0, sa1; };
     std::vector<PinFault> pinf;
     for (std::size_t k = 0; k < nf; ++k) {
-      const Fault& f = faults[lo + k];
+      const Fault& f = lanes[k];
       const Word m = Word{1} << k;
       if (f.pin < 0) (f.stuck_at_one ? s1 : s0)[f.gate] |= m;
       else pinf.push_back({f.gate, static_cast<std::uint32_t>(f.pin), f.stuck_at_one ? 0 : m, f.stuck_at_one ? m : 0});
@@ -645,6 +659,7 @@ std::vector<char> stil_detects(const Netlist& nl, const TraceResult& tr, const S
     };
     std::vector<V3> val(N), state(nflops);  // power-up: X
     std::vector<V3> in(pis);
+    const Word used = split ? (Word{1} << (std::size_t{1} << split->size())) - 1 : Word{1};
     // Asynchronous clears and presets act on the state as soon as they are on.
     auto settle = [&] {
       bool changed = false;
@@ -706,10 +721,12 @@ std::vector<char> stil_detects(const Netlist& nl, const TraceResult& tr, const S
       for (std::size_t i = 0; i < nflops; ++i) state[i] = pin_value(nl.flops()[i], 0, val[nl.fanins(nl.flops()[i])[0]]);
     };
     Word found = 0;
+    bool stop = false;
     auto compare = [&](GateId d) {
       const V3 o = val[d];
       const bool g1 = o.one & good_lane, g0 = o.zero & good_lane;
       if (g1 || g0) found |= g1 ? o.zero : o.one;
+      if (want && (found & want) == want) stop = true;
     };
     // Inputs as the tester holds them: precondition 0, test_setup's held values.
     std::vector<int> cur(pis, 0);
@@ -717,8 +734,28 @@ std::vector<char> stil_detects(const Netlist& nl, const TraceResult& tr, const S
       if (fixed[i] >= 0) cur[i] = fixed[i];
     // One load_unload: scan enable on, scan-ins from `bit`, compare the first n
     // scan-out bits of each chain when the previous load or capture left known data.
+    bool checked = false;
+    auto checkpoint = [&] {
+      if (x_lanes) {
+        *x_lanes = 0;
+        for (std::size_t i = 0; i < nflops; ++i) *x_lanes |= ~(state[i].one | state[i].zero) & ~good_lane;
+      }
+      if (to_checkpoint) stop = true;
+      if (x_flops)
+        for (std::size_t i = 0; i < nflops; ++i)
+          if (~(state[i].one | state[i].zero) & used) x_flops->push_back(i);
+      if (split)
+        for (std::size_t t = 0; t < split->size(); ++t) {
+          Word ones = 0;
+          for (std::size_t j = 0; j < 63; ++j) ones |= static_cast<Word>((j >> t) & 1) << j;
+          V3& st = state[(*split)[t]];
+          // Lanes where the flop is known keep their value; the good machine is untouched.
+          const Word x = ~(st.one | st.zero) & ~good_lane;
+          st = {st.one | (ones & x), st.zero | (~ones & x)};
+        }
+    };
     auto load = [&](bool compare_out, auto&& bit) {
-      for (std::size_t t = 0; t < longest; ++t) {
+      for (std::size_t t = 0; t < longest && !stop; ++t) {
         for (std::size_t i = 0; i < pis; ++i) in[i] = v3_const(cur[i]);
         in[input_pos[se]] = v3_const(se_on);
         for (const auto& [i, v] : reset_off) in[i] = v3_const(v);
@@ -729,6 +766,10 @@ std::vector<char> stil_detects(const Netlist& nl, const TraceResult& tr, const S
             if (t < tr.chains[c].cells.size() && so_driver[c] != kNoGate) compare(so_driver[c]);
         clock();
       }
+      if (!checked && !stop) {
+        checked = true;
+        checkpoint();
+      }
     };
     bool have = false;  // the chains hold known data to unload
     if (cfg.chain_test)
@@ -736,7 +777,7 @@ std::vector<char> stil_detects(const Netlist& nl, const TraceResult& tr, const S
         load(have, [&](std::size_t, std::size_t t) { return flush_bit(j, t) == '1'; });
         have = true;
       }
-    if (!cfg.resets.empty()) {  // the reset test: load, resets on with no clock, compare outputs
+    if (!cfg.resets.empty() && !stop) {  // the reset test: load, resets on with no clock, compare outputs
       load(have, [&](std::size_t c, std::size_t t) { return si_bit(c, t, &rt.cube); });
       cur = rt.pis;
       for (std::size_t i = 0; i < pis; ++i) in[i] = v3_const(cur[i]);
@@ -745,6 +786,7 @@ std::vector<char> stil_detects(const Netlist& nl, const TraceResult& tr, const S
       have = true;
     }
     for (const auto& p : patterns) {
+      if (stop) return found;
       load(have, [&](std::size_t c, std::size_t t) { return si_bit(c, t, &p); });
       cur = capture_pis(p);
       for (std::size_t i = 0; i < pis; ++i) in[i] = v3_const(cur[i]);
@@ -753,9 +795,59 @@ std::vector<char> stil_detects(const Netlist& nl, const TraceResult& tr, const S
       clock();
       have = true;
     }
-    if (have) load(true, [&](std::size_t c, std::size_t t) { return si_bit(c, t, nullptr); });
+    if (have && !stop) load(true, [&](std::size_t c, std::size_t t) { return si_bit(c, t, nullptr); });
+    return found;
+  };
+
+  // Faults left undetected with flops still unknown after the first load: three-valued
+  // logic cannot see a fault that traps an unknown power-up value (a cell that
+  // holds its value while shifting, say), since each value may show, but not
+  // at the same compare. Each such fault is simulated again with a few of
+  // those flops split into every combination of values right after the first
+  // load (the rest unknown); it is detected if every combination is. The flops
+  // to split are added one at a time: each time, the unknown flop nearest its
+  // scan-in, where the unknown values enter the chain.
+  std::vector<std::size_t> chain_pos(nflops, SIZE_MAX);
+  for (const auto& c : tr.chains)
+    for (std::size_t k = 0; k < c.cells.size(); ++k) chain_pos[flop_pos[c.cells[k].flop]] = k;
+  std::vector<std::size_t> retry;
+  for (std::size_t lo = 0; lo < faults.size(); lo += 63) {
+    const std::size_t nf = std::min<std::size_t>(63, faults.size() - lo);
+    const std::vector<Fault> lanes(faults.begin() + static_cast<std::ptrdiff_t>(lo),
+                                   faults.begin() + static_cast<std::ptrdiff_t>(lo + nf));
+    Word x_lanes = 0;
+    const Word found = run(lanes, nullptr, nullptr, 0, false, &x_lanes);
     for (std::size_t k = 0; k < nf; ++k)
       if (found >> k & 1) det[lo + k] = 1;
+      else if (x_lanes >> k & 1) retry.push_back(lo + k);
+  }
+  constexpr std::size_t kMaxRetries = 256;  // bounds the run time on large designs
+  if (retry.size() > kMaxRetries) retry.resize(kMaxRetries);
+  for (std::size_t i : retry) {
+    const std::vector<Fault> lanes(63, faults[i]);
+    std::vector<std::size_t> split, unknown;
+    double last_share = 0;
+    run(lanes, &split, &unknown, 0, true, nullptr);  // no split yet: what is unknown after the first load
+    while (split.size() < kMaxSplit) {
+      std::size_t pick = SIZE_MAX;
+      for (std::size_t f : unknown)
+        if (std::find(split.begin(), split.end(), f) == split.end() &&
+            (pick == SIZE_MAX || chain_pos[f] < chain_pos[pick]))
+          pick = f;
+      if (pick == SIZE_MAX) break;
+      split.push_back(pick);
+      unknown.clear();
+      const Word all = (Word{1} << (std::size_t{1} << split.size())) - 1;
+      const Word got = run(lanes, &split, &unknown, all, false, nullptr) & all;
+      if (got == all) {
+        det[i] = 1;
+        break;
+      }
+      // Give up unless more of the combinations are told apart than before.
+      const double share = static_cast<double>(std::popcount(got)) / static_cast<double>(std::popcount(all));
+      if (share <= last_share) break;
+      last_share = share;
+    }
   }
   return det;
 }

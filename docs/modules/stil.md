@@ -111,6 +111,20 @@ shifting, the inputs keep their last forced value, as on a tester. It prints
 `shifting  detects N more`, and those faults are DS in the TetraMAX classes. It costs
 one run of the whole file per 63 faults, so it runs only on what the chain test leaves.
 
+**Unknown values trapped by a fault.** Three-valued logic misses one kind of fault: a
+scan cell that holds its value unless an enable is on (DC builds these for registers
+with a load enable), with its scan enable pin stuck at the capture value. While
+shifting, that cell keeps whatever it powered up with, so everything shifted through it
+is that value: wrong for either value, but not at the same compare, so three-valued
+simulation never counts it. TetraMAX does. So each fault left with unknown flops after
+the first load is simulated again with a few of them (up to 5, starting nearest the
+scan-in, where unknown values enter the chain) set to every combination of values at
+that point, one combination per lane, the others still unknown. It counts as detected
+only if every combination is. On DC's I2C master this finds the last fault TetraMAX
+has (`dout_reg/SE` SA0) and makes the classes identical; on DC's s9234 it finds 20
+more. It costs up to six more runs per such fault (at most 256 faults), and a run
+stops as soon as every combination is told apart.
+
 ## The reset test
 
 With asynchronous resets (`StilConfig::resets`, filled by `rith atpg` from
@@ -142,7 +156,7 @@ the faults the capture patterns detect is checked the same way. In the two test
 netlists the chain test detects 10 of 16 and 8 of 11 of the faults capture leaves.
 The whole-file credit is checked the same way, on those faults plus every scan
 enable branch: each fault it claims must fail the real file from three power-up
-states, and it must claim everything the chain test does. On `dc_style` with its
+states (every power-up state, on these small netlists), and it must claim everything the chain test does. On `dc_style` with its
 `rst_n`, the faults on the clear gates are in that list too: the reset test adds 4 to
 what the file detects, and every one of them fails the interpreter, which applies the
 clears at once as well. Writing the first check found a real gap: with a single flush load, `test_si1` stuck-at-0

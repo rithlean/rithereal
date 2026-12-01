@@ -1712,15 +1712,17 @@ std::vector<rith::Word> simulate_faulty(const rith::Netlist& nl, const std::vect
   return v;
 }
 
+// power_up >= 0 gives flop i the power-up value of its bit i, else the seed picks it.
 StilRun run_stil(const rith::Netlist& nl, const std::string& text, std::uint64_t seed,
-                 const rith::Fault* fault = nullptr) {
+                 const rith::Fault* fault = nullptr, std::int64_t power_up = -1) {
   StilParser p;
   p.t = stil_tokens(text);
   p.parse();
   std::map<std::string, char> wfc;
   std::mt19937_64 rng(seed);
   std::vector<rith::Word> st(nl.flops().size());
-  for (auto& w : st) w = rng() & 1;  // power-up state: unknown
+  for (std::size_t i = 0; i < st.size(); ++i)  // power-up state: unknown
+    st[i] = power_up >= 0 ? (power_up >> i & 1) : (rng() & 1);
   StilRun run;
   auto clock_of = [&](rith::GateId ff) {
     rith::GateId c = nl.gate(ff).clock;
@@ -1867,7 +1869,7 @@ void check_stil_round_trip(const rith::Netlist& nl, const rith::TraceResult& tr,
   }
   CHECK(credited > 0);  // scan-path faults exist in every test netlist
   // Whole-file credit: a superset of the chain test's, and every fault it
-  // claims fails the real STIL too, for any power-up state. Checked on the
+  // claims fails the real STIL too, for every power-up state. Checked on the
   // uncollapsed faults the capture patterns miss plus each scan enable branch.
   std::vector<rith::Fault> more = left;
   const rith::GateId se_g = nl.find(sc.se_port);
@@ -1886,8 +1888,11 @@ void check_stil_round_trip(const rith::Netlist& nl, const rith::TraceResult& tr,
     if (!whole[i]) continue;
     ++whole_n;
     if (i >= left.size() || !credit[i]) ++whole_extra;
-    for (std::uint64_t seed : {1, 2, 3}) {
-      const bool caught = run_stil(nl, os.str(), seed, &more[i]).mismatches > 0;
+    // Every power-up state on these small netlists (the claim is for all of them).
+    const std::int64_t states = std::int64_t{1} << nl.flops().size();
+    CHECK(nl.flops().size() <= 12);
+    for (std::int64_t pu = 0; pu < states; ++pu) {
+      const bool caught = run_stil(nl, os.str(), 1, &more[i], pu).mismatches > 0;
       CHECK(caught);
       if (!caught) {
         std::cerr << "  " << what << ": whole-file simulation claims " << rith::describe(nl, more[i]) << " but misses it\n";
@@ -1951,6 +1956,50 @@ endmodule
 )";
 
 }  // namespace
+
+// A scan cell that holds its value unless an enable is on, like a DC register
+// with a load enable. With its scan enable stuck at 0 it keeps an unknown
+// power-up value while shifting: three-valued simulation alone cannot credit
+// that, splitting the unknown cell into both values can.
+static const char* const kHoldCell = R"(
+module hold(clk, se, si, a, b, so, y);
+  input clk, se, si, a, b;
+  output so, y;
+  wire q0, q1, q2, d0, d1, d2, m0, m1, m2, e;
+  \$_XOR_ x0 (.A(a), .B(q2), .Y(d0));
+  \$_MUX_ s0 (.A(d0), .B(si), .S(se), .Y(m0));
+  \$_DFF_P_ f0 (.C(clk), .D(m0), .Q(q0));
+  \$_AND_ en (.A(q0), .B(q2), .Y(e));
+  \$_MUX_ h1 (.A(q1), .B(a), .S(e), .Y(d1));
+  \$_MUX_ s1 (.A(d1), .B(q0), .S(se), .Y(m1));
+  \$_DFF_P_ f1 (.C(clk), .D(m1), .Q(q1));
+  \$_OR_ x2 (.A(q1), .B(b), .Y(d2));
+  \$_MUX_ s2 (.A(d2), .B(q1), .S(se), .Y(m2));
+  \$_DFF_P_ f2 (.C(clk), .D(m2), .Q(q2));
+  \$_AND_ xy (.A(q1), .B(a), .Y(y));
+  assign so = q2;
+endmodule
+)";
+
+TEST(stil_credits_a_trapped_unknown_value) {
+  const auto nl = verilog_str(kHoldCell);
+  rith::TraceConfig tc;
+  tc.se_port = "se";
+  const auto tr = rith::trace_scan_chains(nl, tc);
+  CHECK(tr.chains.size() == 1 && tr.chains[0].cells.size() == 3);
+  rith::StilConfig sc;
+  sc.se_port = "se";
+  check_stil_round_trip(nl, tr, sc, "hold cell");  // every credit fails the file from all 8 power-ups
+  rith::AtpgConfig ac;
+  ac.hold[sc.se_port] = false;
+  const auto r = rith::run_atpg(nl, ac);
+  std::ostringstream os;
+  rith::write_stil_patterns(os, nl, tr, r.patterns, sc);
+  // f1's scan enable pin stuck at 0: f1 holds whatever it powered up with.
+  const rith::Fault f{nl.find("m1"), 0, false};
+  CHECK(rith::stil_detects(nl, tr, sc, r.patterns, {f})[0] == 1);
+  for (std::int64_t pu = 0; pu < 8; ++pu) CHECK(run_stil(nl, os.str(), 1, &f, pu).mismatches > 0);
+}
 
 TEST(stil_patterns_run_on_the_netlist) {
   {

@@ -170,6 +170,37 @@ The next outside check: load rith's file into TestMAX (`set_patterns -external
 patterns.stil`, `run_simulation`) or Tessent, which simulate it with their own models
 and report any expected value they disagree with.
 
+## Verilog testbench (`testbench.hpp`)
+
+`write_verilog_testbench` (`rith atpg --testbench FILE`, and `NAME_tb.v` from
+`rith run` and `save`) writes the same patterns as a self-contained Verilog-2001
+testbench. Both writers print one `ScanProgram` (`scan_program()`: the list of
+loads and captures with their data), so the testbench and the STIL file cannot
+disagree. A simulator then checks rith's expected values against the real netlist
+and the library's own cell models, which rith's simulator never sees: a second
+opinion, as TetraMAX's `write_testbench` gives for its patterns.
+
+- Cycle timing is the STIL waveform table: inputs at 0 ns, strobe at 40 ns, clock
+  pulse 45 to 55 ns, period 100 ns.
+- `load_unload` turns scan enable on and the resets off and shifts every chain at
+  once (shorter chains padded as in the STIL); the other inputs keep their values.
+  `capture` forces every input, strobes every output, then pulses the clocks (not in
+  the reset test).
+- A mismatch names the step, what was being unloaded, the chain, the shift and the
+  cell (counted from scan-out), or the output. The chain test reports on its own
+  (`chain test: pass`), and `+chain_only` stops there: the quick check of a new scan
+  netlist. `+max_errors=N` limits the messages; `+vcd` dumps waveforms.
+- The DUT is connected by port name. For a Verilog netlist the module's declared
+  ports are used, so buses connect as buses; otherwise one scalar port per input
+  and output, as `write_verilog` writes them.
+
+`tests/sim/check_testbench.sh` simulates it in Icarus Verilog on ISCAS'89 circuits
+mapped to `tests/data/tiny.lib` (models in `tests/sim/tiny_cells.v`), with 1 to 16
+chains, and on `dc_style.v` with its asynchronous reset. It also checks that the
+testbench fails where it should: a cell whose scan-in is tied (the chain test
+fails), a changed gate (a pattern fails, the chain test passes) and a flop that
+ignores its reset (the reset test fails).
+
 ## Known limits
 
 - Full scan only: every flop must be on a traced chain.

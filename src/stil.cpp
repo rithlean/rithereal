@@ -99,8 +99,8 @@ std::vector<Word> simulate_settled(const Netlist& nl, const std::vector<Word>& p
 
 }  // namespace
 
-StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const TraceResult& tr,
-                                const std::vector<TestCube>& patterns, const StilConfig& cfg) {
+ScanProgram scan_program(const Netlist& nl, const TraceResult& tr, const std::vector<TestCube>& patterns,
+                         const StilConfig& cfg) {
   if (!tr.broken.empty()) throw std::runtime_error("scan chain at '" + tr.broken.front() + "' is broken");
   if (!tr.off_chain.empty())
     throw std::runtime_error(std::to_string(tr.off_chain.size()) + " flop(s) are on no scan chain, such as " +
@@ -136,24 +136,159 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
   }
   const int se_off = cfg.se_active_high ? 0 : 1;
 
-  std::vector<std::string> pi_names, clk_names, po_names, si_names, so_names;
-  std::vector<std::size_t> pi_index;  // positions in nl.inputs() of the "_pi" signals
+  ScanProgram prog;
   for (std::size_t i = 0; i < pis; ++i) {
     const GateId g = nl.inputs()[i];
     // Clocks are in "_pi" too (forced to 0 in capture), as TetraMAX writes them.
-    if (clock_set.count(g)) clk_names.push_back(nl.gate(g).name);
-    pi_names.push_back(nl.gate(g).name);
-    pi_index.push_back(i);
+    if (clock_set.count(g)) prog.clk_names.push_back(nl.gate(g).name);
+    prog.pi_names.push_back(nl.gate(g).name);
   }
-  for (const auto& [name, d] : nl.outputs()) po_names.push_back(name);
-  std::set<std::string> si_set, so_set;
+  for (const auto& [name, d] : nl.outputs()) prog.po_names.push_back(name);
   std::size_t longest = 0;
+  for (const auto& c : tr.chains) longest = std::max(longest, c.cells.size());
+  prog.longest = longest;
+
+  StilSummary& sum = prog.summary;
+  sum.patterns = patterns.size();
+  sum.chains = tr.chains.size();
+  sum.longest = longest;
+  sum.clocks = prog.clk_names.size();
+  sum.tester_cycles = 1;
+  std::vector<std::string> unload(tr.chains.size());  // expected scan-out of the previous pattern
+  std::string unload_label;                            // the step that left it
+  auto load_step = [&](std::string label, std::vector<std::string> si) {
+    ScanStep st;
+    st.kind = ScanStep::Load;
+    st.label = std::move(label);
+    st.unloads = unload_label;
+    for (std::size_t i = 0; i < tr.chains.size(); ++i)
+      st.so.push_back(unload[i].empty() ? std::string(longest, 'X') : unload[i]);
+    st.si = std::move(si);
+    prog.steps.push_back(std::move(st));
+    sum.tester_cycles += longest;
+  };
+  auto cube_si = [&](const TestCube* cube) {
+    std::vector<std::string> r;
+    for (const auto& c : tr.chains) {
+      const std::size_t n = c.cells.size();
+      std::string s(longest, '0');
+      if (cube)
+        for (std::size_t t = longest - n; t < longest; ++t) {
+          const auto& cell = c.cells[longest - 1 - t];
+          const std::int8_t v = (*cube)[pis + flop_pos[cell.flop]];
+          s[t] = static_cast<char>('0' + ((v == 1) != cell.inverted));
+        }
+      r.push_back(s);
+    }
+    return r;
+  };
+  auto capture_step = [&](const std::vector<Word>& pi, const std::vector<Word>& val, bool pulse) {
+    ScanStep st;
+    st.kind = ScanStep::Capture;
+    st.pulse = pulse;
+    for (std::size_t i = 0; i < pis; ++i) st.pi += static_cast<char>('0' + (pi[i] & 1));
+    for (const auto& [name, d] : nl.outputs()) st.po += (val[d] & 1) ? 'H' : 'L';
+    prog.steps.push_back(std::move(st));
+    sum.tester_cycles += pulse ? 2 : 1;
+  };
+
+  // test_setup: clocks off, scan enable off, held inputs at their values.
+  if (cfg.chain_test && !tr.chains.empty()) {
+    // Flush: two loads with no capture; each unload expects the stream back,
+    // shifted by the chain length and inverted where the chain inverts.
+    for (std::size_t j = 0; j < kFlushLoads; ++j) {
+      std::string s(longest, '0');
+      for (std::size_t t = 0; t < longest; ++t) s[t] = flush_bit(j, t);
+      load_step("chain test " + std::to_string(j + 1), std::vector<std::string>(tr.chains.size(), s));
+      for (std::size_t i = 0; i < tr.chains.size(); ++i) {
+        const auto& c = tr.chains[i];
+        const std::size_t n = c.cells.size();
+        // After the load, cell k holds the stream bit shifted in at step L-1-k
+        // (inverted by the path to it); it reaches scan-out at unload step n-1-k.
+        std::string u(longest, 'X');
+        for (std::size_t t = 0; t < n; ++t) {
+          const std::size_t k = n - 1 - t;
+          const bool in = flush_bit(j, longest - 1 - k) == '1';
+          u[t] = (in != c.so_inverted) ? 'H' : 'L';  // scan-in to scan-out parity
+        }
+        unload[i] = u;
+      }
+      unload_label = "chain test " + std::to_string(j + 1);
+    }
+  }
+  std::vector<Word> pi(pis), st(nflops);
+  if (!cfg.resets.empty() && !tr.chains.empty()) {
+    std::vector<char> is_clock(nl.size(), 0);
+    for (GateId c : clock_set) is_clock[c] = 1;
+    const auto rt = reset_test(nl, cfg, fixed, is_clock, se);
+    load_step("reset test", cube_si(&rt.cube));
+    for (std::size_t i = 0; i < pis; ++i) pi[i] = rt.pis[i] ? 1 : 0;
+    for (std::size_t i = 0; i < nflops; ++i) st[i] = rt.cube[pis + i] ? 1 : 0;
+    const auto val = simulate_settled(nl, pi, st);
+    capture_step(pi, val, false);
+    sum.reset_test = true;
+    for (std::size_t i = 0; i < tr.chains.size(); ++i) {
+      const auto& c = tr.chains[i];
+      const std::size_t n = c.cells.size();
+      std::string u(longest, 'X');
+      for (std::size_t t = 0; t < n; ++t) {
+        const auto& cell = c.cells[n - 1 - t];
+        u[t] = ((st[flop_pos[cell.flop]] & 1) != (c.so_inverted != cell.inverted)) ? 'H' : 'L';
+      }
+      unload[i] = u;
+    }
+    unload_label = "reset test";
+  }
+  for (std::size_t k = 0; k < patterns.size(); ++k) {
+    const auto& p = patterns[k];
+    if (p.size() != pis + nflops) throw std::runtime_error("pattern " + std::to_string(k) + " has the wrong width");
+    for (auto v : p)
+      if (v < 0) throw std::runtime_error("pattern " + std::to_string(k) + " has an X; fill it first");
+    // The values really applied in capture: scan enable off, held inputs, clocks at 0.
+    for (std::size_t i = 0; i < pis; ++i) {
+      int v = p[i];
+      if (fixed[i] >= 0) v = fixed[i];
+      if (nl.inputs()[i] == se) v = se_off;
+      if (clock_set.count(nl.inputs()[i])) v = 0;
+      pi[i] = v ? 1 : 0;
+    }
+    for (std::size_t i = 0; i < nflops; ++i) st[i] = p[pis + i] ? 1 : 0;
+    const auto val = simulate_settled(nl, pi, st);
+    load_step("pattern " + std::to_string(k), cube_si(&p));
+    capture_step(pi, val, !prog.clk_names.empty());
+    for (std::size_t i = 0; i < tr.chains.size(); ++i) {
+      const auto& c = tr.chains[i];
+      const std::size_t n = c.cells.size();
+      std::string s(longest, 'X');
+      for (std::size_t t = 0; t < n; ++t) {
+        const auto& cell = c.cells[n - 1 - t];
+        const bool captured = val[nl.fanins(cell.flop)[0]] & 1;
+        s[t] = (captured != (c.so_inverted != cell.inverted)) ? 'H' : 'L';
+      }
+      unload[i] = s;
+    }
+    unload_label = "pattern " + std::to_string(k);
+  }
+  if ((!patterns.empty() || cfg.chain_test || sum.reset_test) && !tr.chains.empty()) load_step("end", cube_si(nullptr));
+  return prog;
+}
+
+StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const TraceResult& tr,
+                                const std::vector<TestCube>& patterns, const StilConfig& cfg) {
+  const ScanProgram prog = scan_program(nl, tr, patterns, cfg);
+  const auto& pi_names = prog.pi_names;
+  const auto& clk_names = prog.clk_names;
+  const auto& po_names = prog.po_names;
+  const std::size_t longest = prog.longest;
+  const GateId se = nl.find(cfg.se_port);
+  const int se_off = cfg.se_active_high ? 0 : 1;
+  std::vector<std::string> si_names, so_names;
+  std::set<std::string> si_set, so_set;
   for (const auto& c : tr.chains) {
     si_names.push_back(c.si_port);
     so_names.push_back(c.so_port);
     si_set.insert(c.si_port);
     so_set.insert(c.so_port);
-    longest = std::max(longest, c.cells.size());
   }
   auto cell_name = [&](GateId f) {
     return f < cfg.cell_names.size() && !cfg.cell_names[f].empty() ? cfg.cell_names[f] : nl.gate(f).name;
@@ -246,133 +381,23 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
   out << " }\n  }\n}\n\n";
 
   // The applied values and the good-machine responses.
-  StilSummary sum;
-  sum.patterns = patterns.size();
-  sum.chains = tr.chains.size();
-  sum.longest = longest;
-  sum.clocks = clk_names.size();
-  sum.tester_cycles = 1;
-  std::vector<std::string> unload(tr.chains.size());  // expected scan-out of the previous pattern
-  auto load_unload = [&](const TestCube* cube) {
-    out << "  Call \"load_unload\" {";
-    for (std::size_t i = 0; i < tr.chains.size(); ++i) {
-      const auto& c = tr.chains[i];
-      out << " " << q(c.so_port) << " = " << (unload[i].empty() ? std::string(longest, 'X') : unload[i]) << ";";
-    }
-    for (std::size_t i = 0; i < tr.chains.size(); ++i) {
-      const auto& c = tr.chains[i];
-      const std::size_t n = c.cells.size();
-      std::string s(longest, '0');
-      if (cube)
-        for (std::size_t t = longest - n; t < longest; ++t) {
-          const auto& cell = c.cells[longest - 1 - t];
-          const std::int8_t v = (*cube)[pis + flop_pos[cell.flop]];
-          s[t] = static_cast<char>('0' + ((v == 1) != cell.inverted));
-        }
-      out << " " << q(c.si_port) << " = " << s << ";";
-    }
-    out << " }\n";
-    sum.tester_cycles += longest;
-  };
   out << "Pattern \"_pattern_\" {\n  W \"_default_WFT_\";\n";
   out << "  \"precondition all Signals\": C { \"_pi\" = " << std::string(pi_names.size(), '0') << "; \"_po\" = " << poX
       << "; }\n";
   out << "  Macro \"test_setup\";\n";
-  if (cfg.chain_test && !tr.chains.empty()) {
-    // Flush: two loads with no capture; each unload expects the stream back,
-    // shifted by the chain length and inverted where the chain inverts.
-    for (std::size_t j = 0; j < kFlushLoads; ++j) {
-      out << "  \"chain test " << j + 1 << "\": Call \"load_unload\" {";
-      for (std::size_t i = 0; i < tr.chains.size(); ++i)
-        out << " " << q(tr.chains[i].so_port) << " = " << (unload[i].empty() ? std::string(longest, 'X') : unload[i])
-            << ";";
-      std::string s(longest, '0');
-      for (std::size_t t = 0; t < longest; ++t) s[t] = flush_bit(j, t);
-      for (const auto& c : tr.chains) out << " " << q(c.si_port) << " = " << s << ";";
+  for (const auto& step : prog.steps) {
+    if (step.kind == ScanStep::Load) {
+      out << "  " << q(step.label) << ": Call \"load_unload\" {";
+      for (std::size_t i = 0; i < tr.chains.size(); ++i) out << " " << q(tr.chains[i].so_port) << " = " << step.so[i] << ";";
+      for (std::size_t i = 0; i < tr.chains.size(); ++i) out << " " << q(tr.chains[i].si_port) << " = " << step.si[i] << ";";
       out << " }\n";
-      sum.tester_cycles += longest;
-      for (std::size_t i = 0; i < tr.chains.size(); ++i) {
-        const auto& c = tr.chains[i];
-        const std::size_t n = c.cells.size();
-        // After the load, cell k holds the stream bit shifted in at step L-1-k
-        // (inverted by the path to it); it reaches scan-out at unload step n-1-k.
-        std::string u(longest, 'X');
-        for (std::size_t t = 0; t < n; ++t) {
-          const std::size_t k = n - 1 - t;
-          const bool in = flush_bit(j, longest - 1 - k) == '1';
-          u[t] = (in != c.so_inverted) ? 'H' : 'L';  // scan-in to scan-out parity
-        }
-        unload[i] = u;
-      }
+    } else {
+      out << "  Call " << q(step.pulse ? capture_name : "capture") << " { \"_pi\" = " << step.pi << "; \"_po\" = " << step.po
+          << "; }\n";
     }
-  }
-  std::vector<Word> pi(pis), st(nflops);
-  if (!cfg.resets.empty() && !tr.chains.empty()) {
-    std::vector<char> is_clock(nl.size(), 0);
-    for (GateId c : clock_set) is_clock[c] = 1;
-    const auto rt = reset_test(nl, cfg, fixed, is_clock, se);
-    out << "  \"reset test\": ";
-    load_unload(&rt.cube);
-    for (std::size_t i = 0; i < pis; ++i) pi[i] = rt.pis[i] ? 1 : 0;
-    for (std::size_t i = 0; i < nflops; ++i) st[i] = rt.cube[pis + i] ? 1 : 0;
-    const auto val = simulate_settled(nl, pi, st);
-    std::string piv, pov;
-    for (std::size_t i : pi_index) piv += static_cast<char>('0' + (pi[i] & 1));
-    for (const auto& [name, d] : nl.outputs()) pov += (val[d] & 1) ? 'H' : 'L';
-    out << "  Call \"capture\" { \"_pi\" = " << piv << "; \"_po\" = " << pov << "; }\n";
-    sum.tester_cycles += 1;
-    sum.reset_test = true;
-    for (std::size_t i = 0; i < tr.chains.size(); ++i) {
-      const auto& c = tr.chains[i];
-      const std::size_t n = c.cells.size();
-      std::string u(longest, 'X');
-      for (std::size_t t = 0; t < n; ++t) {
-        const auto& cell = c.cells[n - 1 - t];
-        u[t] = ((st[flop_pos[cell.flop]] & 1) != (c.so_inverted != cell.inverted)) ? 'H' : 'L';
-      }
-      unload[i] = u;
-    }
-  }
-  for (std::size_t k = 0; k < patterns.size(); ++k) {
-    const auto& p = patterns[k];
-    if (p.size() != pis + nflops) throw std::runtime_error("pattern " + std::to_string(k) + " has the wrong width");
-    for (auto v : p)
-      if (v < 0) throw std::runtime_error("pattern " + std::to_string(k) + " has an X; fill it first");
-    // The values really applied in capture: scan enable off, held inputs, clocks at 0.
-    for (std::size_t i = 0; i < pis; ++i) {
-      int v = p[i];
-      if (fixed[i] >= 0) v = fixed[i];
-      if (nl.inputs()[i] == se) v = se_off;
-      if (clock_set.count(nl.inputs()[i])) v = 0;
-      pi[i] = v ? 1 : 0;
-    }
-    for (std::size_t i = 0; i < nflops; ++i) st[i] = p[pis + i] ? 1 : 0;
-    const auto val = simulate_settled(nl, pi, st);
-    out << "  \"pattern " << k << "\": ";
-    load_unload(&p);
-    std::string piv, pov;
-    for (std::size_t i : pi_index) piv += static_cast<char>('0' + (pi[i] & 1));
-    for (const auto& [name, d] : nl.outputs()) pov += (val[d] & 1) ? 'H' : 'L';
-    out << "  Call " << q(capture_name) << " { \"_pi\" = " << piv << "; \"_po\" = " << pov << "; }\n";
-    sum.tester_cycles += clk_names.empty() ? 1 : 2;
-    for (std::size_t i = 0; i < tr.chains.size(); ++i) {
-      const auto& c = tr.chains[i];
-      const std::size_t n = c.cells.size();
-      std::string s(longest, 'X');
-      for (std::size_t t = 0; t < n; ++t) {
-        const auto& cell = c.cells[n - 1 - t];
-        const bool captured = val[nl.fanins(cell.flop)[0]] & 1;
-        s[t] = (captured != (c.so_inverted != cell.inverted)) ? 'H' : 'L';
-      }
-      unload[i] = s;
-    }
-  }
-  if ((!patterns.empty() || cfg.chain_test || sum.reset_test) && !tr.chains.empty()) {
-    out << "  \"end\": ";
-    load_unload(nullptr);
   }
   out << "}\n";
-  return sum;
+  return prog.summary;
 }
 
 namespace {

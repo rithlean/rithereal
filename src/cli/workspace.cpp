@@ -305,10 +305,16 @@ int cmd_save(Session& s, const Args& a) {
   if (st.atpg) {
     const auto& at = *st.atpg;
     write_text_file(s, st.path(".pat"), [&](std::ostream& o) { write_patterns(o, at.tested.nl, at.run.r.patterns); });
-    if (at.run.chains)
+    if (at.run.chains) {
       write_text_file(s, st.path(".stil"), [&](std::ostream& o) {
         write_stil_patterns(o, at.tested.nl, at.run.trace, at.run.r.patterns, at.run.stil);
       });
+      TestbenchConfig tb;
+      tb.ports = at.tested.ports;
+      write_text_file(s, st.path("_tb.v"), [&](std::ostream& o) {
+        write_verilog_testbench(o, at.tested.nl, at.run.trace, at.run.r.patterns, at.run.stil, tb);
+      });
+    }
   }
   if (!s.runs.empty()) {
     Json runs = Json::array();
@@ -349,7 +355,7 @@ void add_workspace_commands() {
                     g, 0, 0, {}, {}, cmd_compare});
   register_command({"save", "[DIR]", "write the loaded design and its results to a folder",
                     "Writes NAME.v (or .bench), the scan files (SPF, DEF, Tessent, report) if it has chains, "
-                    "NAME.pat and NAME.stil from the last atpg, and NAME_runs.json with the compare table.",
+                    "NAME.pat, NAME.stil and NAME_tb.v (Verilog testbench) from the last atpg, and NAME_runs.json with the compare table.",
                     g, 0, 1, {}, {"save out/s5378"}, cmd_save});
 }
 

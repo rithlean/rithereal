@@ -15,3 +15,22 @@ jobs:
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure
+  testbench-sim:
+    # rith atpg --testbench, simulated in Icarus Verilog on ISCAS'89 circuits
+    # mapped to tests/data/tiny.lib (see tests/sim/check_testbench.sh).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Icarus Verilog
+        run: sudo apt-get update && sudo apt-get install -y iverilog
+      - name: Build
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel
+      - name: Download ISCAS'89 circuits
+        run: |
+          mkdir -p iscas89
+          for c in s298 s1423 s5378 s9234 s13207; do
+            curl -fsSL --retry 4 -o iscas89/$c.bench \
+              https://raw.githubusercontent.com/ispras/hdl-benchmarks/master/iscas89/bench/$c.bench
+          done
+      - name: Simulate the testbenches
+        run: tests/sim/check_testbench.sh build/rith iscas89

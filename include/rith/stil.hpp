@@ -76,6 +76,35 @@ std::vector<char> chain_test_detects(const Netlist& nl, const TraceResult& chain
 std::vector<char> stil_detects(const Netlist& nl, const TraceResult& chains, const StilConfig& cfg,
                                const std::vector<TestCube>& patterns, const std::vector<Fault>& faults);
 
+// Every cycle a STIL file applies, as data: write_stil_patterns and
+// write_verilog_testbench both print it, so the two always agree.
+struct ScanStep {
+  enum Kind { Load, Capture } kind = Load;
+  // Load (the "load_unload" procedure, `longest` shift cycles): per chain, the
+  // scan-in characters (0/1, the first shifted first) and the expected scan-out
+  // (H/L/X, the first is the cell next to scan-out).
+  std::string label;    // "chain test 1", "reset test", "pattern 7", "end"
+  std::string unloads;  // the step whose data this load shifts out; empty when nothing is known
+  std::vector<std::string> si, so;
+  // Capture: inputs forced (0/1 per input, in Netlist::inputs() order) and
+  // outputs measured (H/L per output), then a clock pulse unless `pulse` is
+  // false (the reset test).
+  bool pulse = true;
+  std::string pi, po;
+};
+
+struct ScanProgram {
+  std::vector<std::string> pi_names, clk_names, po_names;  // every input; the clocks among them; every output
+  std::size_t longest = 0;
+  std::vector<ScanStep> steps;  // after test_setup, in order
+  StilSummary summary;
+};
+
+// The test program the STIL file holds: the chain test, the reset test, each
+// pattern's load and capture, and the final unload. Throws as write_stil_patterns.
+ScanProgram scan_program(const Netlist& nl, const TraceResult& chains, const std::vector<TestCube>& patterns,
+                         const StilConfig& cfg);
+
 // Throws std::runtime_error when the netlist cannot be tested through its
 // chains as they are: flops on no chain, broken chains, flops on a falling or
 // inverted clock, or a clock that is not an input.

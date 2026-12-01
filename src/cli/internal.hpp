@@ -14,6 +14,7 @@
 #include "rith/design.hpp"
 #include "rith/plugin.hpp"
 #include "rith/stil.hpp"
+#include "rith/testbench.hpp"
 #include "rith/tpi.hpp"
 
 namespace rith::cli::detail {
@@ -29,12 +30,14 @@ struct Loaded {
   Netlist nl;
   std::vector<std::string> inst_of;  // per gate: instance name for flops, else empty
   std::vector<CellPin> cell_pins;    // library cell pins and ports (empty: not a library netlist)
+  std::vector<TestbenchPort> ports;  // the Verilog module's ports as declared (empty: scalar ports, as nl names them)
   std::string cell_name(GateId f) const {
     return f < inst_of.size() && !inst_of[f].empty() ? inst_of[f] : nl.gate(f).name;
   }
 };
 Loaded load_with_cells(Session& s, const std::string& path);
 Loaded from_elaboration(const Design& d, Elaboration e);
+std::vector<TestbenchPort> testbench_ports(const Design& d);
 
 template <class F>
 void write_text_file(Session& s, const std::string& path, F&& f) {
@@ -95,6 +98,7 @@ struct AtpgRequest {
   AtpgConfig cfg;
   std::string patterns_file;   // rith's own pattern format; empty = none
   std::string stil_file;       // STIL patterns; empty = none
+  std::string testbench_file;  // Verilog testbench for the same patterns; empty = none
   ChainSearch chains;          // for STIL
   bool through_chains = false; // test through the scan chains (scan enable off, chain test) without a STIL file
   std::size_t show_aborted = 0;

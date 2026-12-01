@@ -1,6 +1,11 @@
 # Tests and continuous integration
 
-Files: `tests/test_main.cpp`, `tests/data/`, `CMakeLists.txt`, `.github/workflows/ci.yml`
+Files: `tests/test_main.cpp`, `tests/data/`, `tests/sim/`, `CMakeLists.txt`, `.github/workflows/ci.yml`
+
+CI also has a `testbench-sim` job: it installs Icarus Verilog, downloads five
+ISCAS'89 circuits and runs `tests/sim/check_testbench.sh`, which simulates
+`rith atpg --testbench` output on scan netlists and checks it passes on good
+netlists and fails on broken ones (see [stil.md](stil.md)).
 
 [Back to the index](../README.md) · [Architecture](../architecture.md)
 

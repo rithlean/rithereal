@@ -202,7 +202,7 @@ void step_atpg(Session& s, FlowState& st) {
     }
   }
   if (why_not.empty()) {
-    if (st.write_files) req.stil_file = st.path(".stil");
+    if (st.write_files) req.stil_file = st.path(".stil"), req.testbench_file = st.path("_tb.v");
     else req.through_chains = true;
   } else if (!l.nl.flops().empty()) {
     s.warn((st.write_files ? "no STIL patterns: " : "testing in the full-scan view, not through chains: ") + why_not);
@@ -421,7 +421,8 @@ void refresh_run_command() {
        "  NAME_tp.v       netlist with test points        NAME_scan.v     scan-inserted netlist\n"
        "  NAME_scan.spf   STIL protocol (TestMAX)         NAME_tessent.*  Tessent dofile and testproc\n"
        "  NAME_scan.def   DEF scan chains                 NAME.stil       STIL test patterns\n"
-       "  NAME.pat        rith patterns                   NAME_report.json  everything, machine-readable\n"
+       "  NAME.pat        rith patterns                   NAME_tb.v       Verilog testbench, same patterns\n"
+       "  NAME_report.json  everything, machine-readable\n"
        "A step that fails a check (mission mode changed, a chain does not shift) stops the flow, exit code 1.\n"
        "A .bench netlist (or Verilog without --lib) runs tpi and atpg in the full-scan view; scan is skipped.\n\n"
        "steps:\n";

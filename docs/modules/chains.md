@@ -27,16 +27,23 @@ flop state random. Then each flop's next state is matched against every source:
 
 ```mermaid
 flowchart TD
-  A(["trace_scan_chains(nl, cfg)"]) --> B["simulate 4 blocks: SE on, tied inputs fixed,<br/>other inputs and flop states random"]
-  B --> C["signature of each source: inputs and flop states,<br/>in both polarities"]
-  C --> D["pred(flop) = the source whose signature<br/>equals the flop's next state"]
-  D --> E["candidate ends: outputs whose value<br/>equals a flop's state"]
-  E --> F["walk pred back from each end<br/>until a scan-in input"]
-  F --> G{"reached an input?"}
-  G -->|yes| H["chain: input, flops in shift order, output"]
-  G -->|"no, and the walk passed 2+ flops"| I["broken: reported by its output"]
-  H --> J["drop ends that tap the middle of a longer chain"]
-  J --> K(["chains, broken outputs, flops off every chain"])
+  S(["Start: trace_scan_chains(nl, cfg)"]) --> B[["simulate 4 blocks: SE on, tied inputs fixed,<br/>other inputs and flop states random"]]
+  B --> C["signature of every source (inputs, flop states),<br/>in both polarities"]
+  C --> D["for each flop: pred(flop) = the source whose<br/>signature equals the flop's next state, if any"]
+  D --> F["ends = outputs whose value equals a flop's state;<br/>o = first end"]
+  F --> L{"end o<br/>left?"}
+  L -->|Yes| W["x = the flop at o"]
+  W --> W1{"pred(x) is<br/>a flop?"}
+  W1 -->|Yes| W2["x = pred(x)"] --> W1
+  W1 -->|No| G{"pred(x) is<br/>an input?"}
+  G -->|Yes| H["chain: input, flops in shift order, output"]
+  G -->|No| I{"walk passed<br/>2+ flops?"}
+  I -->|Yes| J["broken chain, reported by its output"]
+  I -->|No| N
+  H & J --> N["o = next end"] --> L
+  L -->|No| K["drop ends that tap the middle of a longer chain"]
+  K --> Z[/"return chains, broken outputs,<br/>flops off every chain"/]
+  Z --> E(["End"])
 ```
 
 Matching values instead of following pins means the trace sees through anything that

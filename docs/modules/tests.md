@@ -29,14 +29,20 @@ undefined-behaviour sanitizers). The test program gets the path of `tests/data` 
 
 ```mermaid
 flowchart TD
-  A(["main"]) --> B["for each registered TEST"]
-  B --> C["run it; a failed CHECK prints file:line<br/>and the test keeps going"]
-  C --> D{"any CHECK failed or<br/>an exception escaped?"}
-  D -->|yes| E["print '[ FAIL ] name', count it"]
-  D -->|no| F["print '[ pass ] name'"]
-  E & F --> B
-  B -->|done| G["print 'N/M tests passed'"]
-  G --> H(["exit 1 if anything failed, else 0"])
+  S(["Start: main()"]) --> A["failed = 0; t = first registered TEST"]
+  A --> L{"test t<br/>left?"}
+  L -->|Yes| B["before = failure count"]
+  B --> C[["run t: a failed CHECK prints file:line<br/>and the test keeps going"]]
+  C --> D{"exception<br/>escaped?"}
+  D -->|Yes| D1[/"print 'uncaught exception'"/] --> D2["failure count + 1"] --> F
+  D -->|No| F{"failure count<br/>> before?"}
+  F -->|Yes| G[/"print '[ FAIL ] name'"/] --> G1["failed = failed + 1"] --> N
+  F -->|No| H[/"print '[ pass ] name'"/] --> N
+  N["t = next test"] --> L
+  L -->|No| P[/"print 'N/M tests passed'"/]
+  P --> Q{"failed = 0?"}
+  Q -->|Yes| E0(["End: exit 0"])
+  Q -->|No| E1(["End: exit 1"])
 ```
 
 ## What is tested
@@ -69,10 +75,9 @@ combinations:
 
 ```mermaid
 flowchart LR
-  P["push or pull request"] --> M{"matrix"}
-  M --> U1["ubuntu, sanitizers off"]
-  M --> U2["ubuntu, sanitizers on"]
-  M --> M1["macOS, sanitizers off"]
-  M --> M2["macOS, sanitizers on"]
-  U1 & U2 & M1 & M2 --> S["configure (Debug, warnings as errors)<br/>build, ctest"]
+  P["push or pull request"] --> U1["ubuntu, sanitizers off"]
+  P --> U2["ubuntu, sanitizers on"]
+  P --> M1["macOS, sanitizers off"]
+  P --> M2["macOS, sanitizers on"]
+  U1 & U2 & M1 & M2 --> S["configure (Debug, warnings as errors),<br/>build, ctest"]
 ```

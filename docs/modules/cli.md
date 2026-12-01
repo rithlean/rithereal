@@ -59,19 +59,21 @@ rith help <command>  /  rith <command> --help
 
 ```mermaid
 flowchart TD
-  A(["rith::cli::main(args)"]) --> B{"first words"}
-  B -->|"--version, --help, help CMD"| H(["print, exit 0"])
-  B -->|"-f FILE (+ --var, --keep-going, --lib, --json)"| S["Session::run_script"]
-  B -->|"shell"| SH["Session::run_shell(stdin)"]
-  B -->|"a command name"| C["Session::run_command(name + global options + the rest)"]
-  B -->|"anything else"| U(["error with a suggestion, exit 2"])
-  C --> P["parse_args: the command's options + global options;<br/>positional count checked"]
-  P -->|UsageError| U2(["error, exit 2"])
-  P --> L["libraries: script ones + --lib (each file read once, cached)"]
-  L --> R["CommandSpec::run(session, args)<br/>prints text, fills session.result()"]
-  R --> J["--json: write the report (also on failure, with the error)"]
-  J --> Z(["exit code"])
-  R -.->|exception| X["print 'error: ...', code 1"] --> J
+  S(["Start: rith::cli::main(args)"]) --> B{"first words?"}
+  B -->|"--version, --help,<br/>help CMD"| H[/"print"/] --> Z0["code = 0"] --> E
+  B -->|"-f FILE"| SC[["Session::run_script"]] --> E
+  B -->|shell| SH[["Session::run_shell(stdin)"]] --> E
+  B -->|anything else| U[/"error with a suggestion"/] --> Z2["code = 2"] --> E
+  B -->|a command name| P["parse_args: the command's options + global options;<br/>check the positional count"]
+  P --> P1{"usage error?"}
+  P1 -->|Yes| U
+  P1 -->|No| L["load the libraries: script ones + --lib<br/>(each file read once, cached)"]
+  L --> R[["CommandSpec::run(session, args):<br/>prints text, fills session.result()"]]
+  R --> R1{"exception<br/>thrown?"}
+  R1 -->|Yes| X[/"print 'error: ...'"/] --> X1["code = 1"] --> J
+  R1 -->|No| J{"--json<br/>given?"}
+  J -->|Yes| J1[/"write the report<br/>(with the error if it failed)"/] --> E
+  J -->|No| E(["End: exit with the code"])
 ```
 
 ## JSON reports
@@ -198,14 +200,23 @@ of the standalone commands (`--points`, `--chains`, `--backtracks`, `--tie`, ...
 
 ```mermaid
 flowchart TD
-  A(["run NAME --steps tpi,scan,atpg"]) --> B{"Verilog and --lib?"}
-  B -->|"yes: design mode"| D["read the Design (cells kept)"]
-  B -->|"no: netlist mode"| N["read the netlist (basic gates)"]
-  D & N --> T["tpi: select_test_points, before/after fault sim;<br/>design mode: insert with cells, mission mode with tp_en = 0"]
-  T --> S["scan (design mode only): insert_scan, mission mode + shift checks,<br/>netlist, SPF, DEF, Tessent files, report"]
-  S --> G["atpg: chains from the scan step (or traced), scan enable held off;<br/>patterns, STIL with chain test, chain-test credit"]
-  G --> R["summary; NAME_report.json"]
-  T & S -.->|"a check failed"| F(["stop, exit 1"])
+  S(["Start: rith run NAME --steps tpi,scan,atpg"]) --> B{"Verilog and --lib?"}
+  B -->|"Yes: design mode"| D[/"read the Design (cells kept)"/]
+  B -->|"No: netlist mode"| N[/"read the netlist (basic gates)"/]
+  D & N --> T0{"tpi step and<br/>--points > 0?"}
+  T0 -->|Yes| T[["tpi: select_test_points, before/after fault sim;<br/>design mode: insert with cells, check mission mode"]]
+  T --> T1{"check<br/>passed?"}
+  T1 -->|No| F["exit code 1"] --> EX(["End: stopped"])
+  T1 -->|Yes| S0
+  T0 -->|No| S0{"scan step and<br/>design mode?"}
+  S0 -->|Yes| SS[["scan: insert_scan, mission mode + shift checks;<br/>netlist, SPF, DEF, Tessent files, report"]]
+  SS --> S1{"checks<br/>passed?"}
+  S1 -->|No| F
+  S1 -->|Yes| G0
+  S0 -->|No| G0{"atpg<br/>step?"}
+  G0 -->|Yes| G[["atpg: chains from the scan step (or traced),<br/>scan enable held off; patterns, STIL, chain-test credit"]] --> R
+  G0 -->|No| R[/"summary; NAME_report.json"/]
+  R --> E(["End"])
 ```
 
 ## Extension points (for the plugin API)
@@ -227,78 +238,99 @@ library or a Python module); the interface is not frozen yet.
 
 ```mermaid
 flowchart TD
-  A(["faultsim"]) --> B["load netlist; read --patterns (10000), --seed (1), --show-undetected (0)"]
-  B --> C["build_fault_list (collapsed)"]
-  C --> D["FaultSimulator, run_random_patterns"]
-  D --> E["print faults, patterns (and whether it stopped early),<br/>detected, coverage (collapsed and uncollapsed), time"]
-  E --> F["list up to N undetected faults with describe()"]
+  S(["Start: rith faultsim"]) --> B[/"load the netlist; read --patterns (10000),<br/>--seed (1), --show-undetected (0)"/]
+  B --> C[["build_fault_list (collapsed)"]]
+  C --> D[["FaultSimulator + run_random_patterns"]]
+  D --> F[/"print faults, patterns, detected,<br/>coverage, time"/]
+  F --> G["k = 0; i = first fault"]
+  G --> GL{"fault i left and<br/>k < N?"}
+  GL -->|Yes| G1{"undetected?"}
+  G1 -->|Yes| G2[/"print describe(fault i)"/] --> G3["k = k + 1"] --> GN
+  G1 -->|No| GN["i = next fault"]
+  GN --> GL
+  GL -->|No| E(["End"])
 ```
 
 ## `testability`
 
 ```mermaid
 flowchart TD
-  A(["testability"]) --> B["load netlist; --top (20)"]
-  B --> C["compute_scoap and compute_cop"]
-  C --> D["for each net that is not a constant"]
-  D --> E{"SCOAP co impossible?"}
-  E -->|yes| F["count as unobservable"]
-  E -->|no| G["rank by min(COP detect SA0, detect SA1)"]
-  F & G --> D
-  D -->|done| H["sort, print the N hardest with CC0, CC1, CO, P(1), P(obs), P(detect)"]
+  S(["Start: rith testability"]) --> B[/"load the netlist; --top N (20)"/]
+  B --> C[["compute_scoap and compute_cop"]]
+  C --> D["g = first net"]
+  D --> DL{"net g<br/>left?"}
+  DL -->|Yes| D1{"constant?"}
+  D1 -->|Yes| DN["g = next net"]
+  D1 -->|No| D2{"SCOAP co<br/>impossible?"}
+  D2 -->|Yes| D3["count as unobservable"] --> DN
+  D2 -->|No| D4["rank by min(COP detect SA0, detect SA1)"] --> DN
+  DN --> DL
+  DL -->|No| H["sort, lowest first"]
+  H --> P[/"print the N hardest nets:<br/>CC0, CC1, CO, P(1), P(obs), P(detect)"/]
+  P --> E(["End"])
 ```
 
 ## `scan`
 
 ```mermaid
 flowchart TD
-  A(["scan"]) --> B{"--lib given and -o given?"}
-  B -->|no| X["error"]
-  B -->|yes| C["ScanConfig from --chains, --max-length, --se, --si-prefix, --so-prefix"]
-  C --> D["read_verilog_design; elaborate = before"]
-  D --> E["insert_scan (edits the design)"]
-  E --> F["print flops scanned, replaced, already scan, left off (with reasons); chains"]
-  F --> G{"--no-verify?"}
-  G -->|no| H["elaborate = after;<br/>verify_mission_mode and verify_shift;<br/>status 1 if either fails"]
-  G -->|yes| I
-  H --> I["write_verilog_design to -o"]
-  I --> J["if asked: --def, --stil, --tessent (dofile + testproc), --report"]
-  J --> Z(["exit status"])
+  S(["Start: rith scan"]) --> B{"--lib and -o<br/>given?"}
+  B -->|No| X[/"error"/] --> EX(["End: exit 1"])
+  B -->|Yes| C["ScanConfig from --chains, --max-length,<br/>--se, --si-prefix, --so-prefix"]
+  C --> D[/"read_verilog_design"/]
+  D --> D1[["before = elaborate(design)"]]
+  D1 --> F[["insert_scan (edits the design)"]]
+  F --> G[/"print flops scanned, replaced, left off (why), chains"/]
+  G --> H{"--no-verify?"}
+  H -->|No| H1[["after = elaborate; verify_mission_mode;<br/>verify_shift"]]
+  H1 --> H2{"both<br/>passed?"}
+  H2 -->|No| H3["status = 1"] --> I
+  H2 -->|Yes| I
+  H -->|Yes| I[/"write_verilog_design to -o"/]
+  I --> J[/"if asked: --def, --stil, --tessent, --report"/]
+  J --> E(["End: exit with status"])
 ```
 
 ## `tpi`
 
 ```mermaid
 flowchart TD
-  A(["tpi"]) --> B{"--lib given and input is .v / .vg / .sv?"}
-  B -->|yes| C["Design mode: read Design, elaborate;<br/>allowed = gates whose name is a real net in the Design"]
-  B -->|no| D["Netlist mode: load netlist"]
-  C & D --> E["TpiConfig: --points (16), --patterns (32768),<br/>--observe-only / --control-only, --cop-only, --seed"]
-  E --> F["select_test_points; print each point and the cost after it"]
-  F --> G["random_coverage before and after; print both"]
-  G --> H{"-o given?"}
-  H -->|no| Z(["exit 0"])
-  H -->|"yes, Design mode"| I["insert_test_points (with --enable, --clock);<br/>verify_mission_mode with tp_en held at 0;<br/>write_verilog_design"]
-  H -->|"yes, Netlist mode"| J["apply_test_points; write_netlist_file"]
-  I --> Z2(["exit 0 if mission mode unchanged, else 1"])
-  J --> Z
+  S(["Start: rith tpi"]) --> B{"--lib given and input<br/>is .v / .vg / .sv?"}
+  B -->|Yes| C[/"Design mode: read the Design; elaborate;<br/>allowed = gates named like a real net"/]
+  B -->|No| D[/"Netlist mode: load the netlist"/]
+  C & D --> F["TpiConfig: --points (16), --patterns (32768),<br/>--observe-only / --control-only, --cop-only, --seed"]
+  F --> G[["select_test_points"]]
+  G --> G1[/"print each point and the cost after it"/]
+  G1 --> H[["random_coverage before and after"]]
+  H --> H1[/"print both"/]
+  H1 --> O{"-o given?"}
+  O -->|No| E(["End: exit 0"])
+  O -->|"Yes, Design mode"| I[["insert_test_points (--enable, --clock);<br/>verify_mission_mode with tp_en = 0"]]
+  I --> I1[/"write_verilog_design"/]
+  I1 --> I2{"mission mode<br/>unchanged?"}
+  I2 -->|Yes| E
+  I2 -->|No| E1(["End: exit 1"])
+  O -->|"Yes, Netlist mode"| J[["apply_test_points"]] --> J1[/"write_netlist_file"/] --> E
 ```
 
 ## `atpg`
 
 ```mermaid
 flowchart TD
-  A(["atpg"]) --> B["load netlist; print reader warnings"]
+  S(["Start: rith atpg"]) --> B[/"load the netlist; print reader warnings"/]
   B --> C{"--trace FAULT?"}
-  C -->|yes| D["find the fault by its describe() name;<br/>Podem::generate with trace;<br/>print the steps"] --> Z0(["exit 0"])
-  C -->|no| E["AtpgConfig: --backtracks (1000), --random (0),<br/>--merge (200), --merge-backtracks (20),<br/>--seed, --no-compact, --plain,<br/>--sat-conflicts (10000), --no-sat, --tie (held inputs)"]
-  E --> ES{"--stil?"}
-  ES -->|yes| ET["trace the chains (--se, --se-active);<br/>hold scan enable off"] --> F
-  ES -->|no| F
-  F["run_atpg; print faults, detected, redundant, aborted,<br/>what SAT solved, coverage, efficiency, patterns, time"]
-  F --> G["--show-aborted N lists aborted faults;<br/>--faults pins adds TetraMAX classes and test coverage;<br/>-o writes the patterns"]
-  G --> GS["--stil: write_stil_patterns with instance names;<br/>chain_test_detects on the faults left: count, coverage with it,<br/>--show-chain-left lists the rest"]
-  GS --> Z(["exit 0, or 1 if run_atpg reported an internal error"])
+  C -->|Yes| D[["find the fault by name;<br/>Podem::generate with trace"]] --> D1[/"print every step"/] --> E0(["End: exit 0"])
+  C -->|No| F["AtpgConfig from --backtracks, --random, --merge,<br/>--merge-backtracks, --seed, --no-compact, --plain,<br/>--sat-conflicts, --no-sat, --tie"]
+  F --> G{"--stil<br/>given?"}
+  G -->|Yes| G1[["trace the chains (--se, --se-active);<br/>hold scan enable off"]] --> H
+  G -->|No| H[["run_atpg"]]
+  H --> I[/"print faults, detected, redundant, aborted,<br/>SAT results, coverage, efficiency, patterns, time"/]
+  I --> J[/"--show-aborted, --faults pins classes,<br/>-o pattern file, if asked"/]
+  J --> K{"--stil<br/>given?"}
+  K -->|Yes| K1[["write_stil_patterns; chain_test_detects;<br/>stil_detects on what is left"]] --> K2[/"print coverage with them"/] --> L
+  K -->|No| L{"internal error<br/>reported?"}
+  L -->|Yes| E1(["End: exit 1"])
+  L -->|No| E0
 ```
 
 In Design mode points are only allowed on nets that exist in the Verilog, not on the

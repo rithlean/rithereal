@@ -27,13 +27,46 @@ Start with the architecture page, then open the module you want to read about.
 
 ## How to read the diagrams
 
-- **Block diagrams** (boxes and arrows going one way) show which part uses which.
-  An arrow from A to B means "A calls or reads B".
-- **Flowcharts** show the steps inside one function, top to bottom. Diamonds are
-  yes/no questions; rounded boxes are the start and the end.
-- **Sequence diagrams** (in a few places) show the order in which parts talk to each
-  other over time.
-- Names in `code font` are real names in the source, so you can search for them.
+There are two kinds of diagram.
+
+- **Block diagrams** (boxes and arrows, no start or end) show which part uses which,
+  or which data goes where. An arrow from A to B means "A calls, reads or produces B".
+- **Flowcharts** show the steps inside one function or command, in order, using the
+  traditional flowchart symbols:
+
+| Symbol | Shape | Meaning |
+|---|---|---|
+| Terminator | rounded oval | **Start** and **End** of the function. "End: error" means it stops by throwing an error. |
+| Process | rectangle | one step of work, such as setting a variable |
+| Decision | diamond | a question; each arrow out is labelled with an answer (Yes / No, or the cases) |
+| Input / output | parallelogram | reading a file, printing, writing a file, or returning a result |
+| Predefined process | rectangle with double sides | a call to another function that has its own flowchart or page |
+
+Loops are drawn the traditional way: a step that picks the first item, a decision
+such as "item left?", the body, a step that moves to the next item, and an arrow
+back up to the decision. The "No" arrow leaves the loop.
+
+```mermaid
+flowchart TD
+  S(["Start"]) --> I[/"read the input"/]
+  I --> A["i = first item"]
+  A --> L{"item i<br/>left?"}
+  L -->|Yes| C{"i is<br/>valid?"}
+  C -->|Yes| P[["process(i)"]]
+  C -->|No| W["count it as skipped"]
+  P & W --> N["i = next item"]
+  N --> L
+  L -->|No| O[/"return the result"/]
+  O --> E(["End"])
+```
+
+Two other diagram types appear once each: a class diagram of the main data
+structures (on the architecture page) and plain block pictures of circuits (a scan
+chain, a test point). Names in `code font` are real names in the source, so you can
+search for them.
+
+GitHub draws the Start and End terminators as pill shapes (an oval with flat sides),
+which is Mermaid's standard terminator symbol.
 
 ## Words used on these pages
 

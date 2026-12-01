@@ -15,6 +15,7 @@ namespace detail {
 void add_builtin_commands();  // commands.cpp
 void add_flow_command();      // flow.cpp
 void add_workspace_commands();  // workspace.cpp
+void add_plugin_commands();     // plugin.cpp
 }  // namespace detail
 
 std::string version() { return RITH_VERSION; }
@@ -237,7 +238,8 @@ std::string main_help() {
     << "  rith --version\n";
   const std::vector<std::pair<std::string, std::string>> groups = {
       {"inspect", "look at a netlist"}, {"dft", "DFT steps"}, {"flow", "whole flow"},
-      {"session", "loaded design (rith shell and scripts; tpi, scan, atpg without a file use it)"}};
+      {"session", "loaded design (rith shell and scripts; tpi, scan, atpg without a file use it)"},
+      {"plugins", "plugins (research methods loaded at run time)"}};
   for (const auto& [g, title] : groups) {
     bool any = false;
     for (const auto& c : commands()) {
@@ -252,14 +254,17 @@ std::string main_help() {
   }
   bool other = false;
   for (const auto& c : commands())
-    if (c.group != "inspect" && c.group != "dft" && c.group != "flow" && c.group != "session") {
+    if (c.group != "inspect" && c.group != "dft" && c.group != "flow" && c.group != "session" &&
+        c.group != "plugins") {
       if (!other) o << "\nother:\n";
       other = true;
       o << "  " << c.name << " " << c.args << "  " << c.summary << "\n";
     }
   o << "\nglobal options (any command, anywhere on the line):\n";
   option_lines(o, global_options());
-  o << "\nscript options (with -f):\n"
+  o << "\nbefore the command:\n"
+    << "  --plugin FILE             load a plugin first (also: RITH_PLUGINS=FILE:FILE); repeatable\n"
+    << "\nscript options (with -f):\n"
     << "  --var NAME=VALUE          set a script variable before the script starts; repeatable\n"
     << "  --keep-going              continue after a command fails (exit code is the first failure)\n"
     << "\nFormats are chosen by extension: .bench, .v. Exit codes: 0 ok, 1 failed or a check\n"
@@ -282,6 +287,7 @@ std::vector<CommandSpec>& command_registry() {
     detail::add_builtin_commands();
     detail::add_flow_command();
     detail::add_workspace_commands();
+    detail::add_plugin_commands();
   }
   return r;
 }

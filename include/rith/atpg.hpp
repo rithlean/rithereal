@@ -50,6 +50,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <iosfwd>
 #include <map>
 #include <memory>
@@ -154,6 +155,16 @@ struct AtpgConfig {
   // Faults on these cell pins only (build_pin_fault_list), as TetraMAX and
   // Tessent count them; null = every net (build_fault_list).
   const std::vector<CellPin>* pins = nullptr;
+  // Research hooks (filled by plugins, see plugin.hpp); each may be empty.
+  // fault_list: builds the fault list, instead of `pins` or every net.
+  std::function<FaultList(const Netlist&)> fault_list;
+  // seed_patterns: tests fault-simulated before the random phase; -1 bits are
+  // filled at random and held inputs forced. Those that detect a new fault are kept.
+  std::function<std::vector<TestCube>(const Netlist&, const FaultList&)> seed_patterns;
+  // fault_order: the order PODEM targets faults in (indices into the fault
+  // list), given the faults detected so far. Faults left out follow in list order.
+  std::function<std::vector<std::size_t>(const Netlist&, const FaultList&, const std::vector<char>& detected)>
+      fault_order;
 };
 
 struct AtpgResult {
@@ -161,6 +172,7 @@ struct AtpgResult {
   std::size_t faults = 0;          // collapsed
   std::size_t detected = 0, redundant = 0, aborted = 0;
   std::size_t uncollapsed = 0, detected_uncollapsed = 0, redundant_uncollapsed = 0;
+  std::size_t seed_patterns_kept = 0;    // from AtpgConfig::seed_patterns, before compaction
   std::size_t random_patterns_kept = 0;  // of `patterns`, before compaction
   std::size_t deterministic_patterns = 0;
   std::size_t merge_tries = 0, merged = 0;  // dynamic compaction: faults tried, faults added to a test

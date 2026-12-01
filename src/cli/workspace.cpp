@@ -261,16 +261,19 @@ int cmd_why(Session& s, const Args& a) {
 // ---- compare ----
 int cmd_compare(Session& s, const Args&) {
   if (s.runs.empty()) throw UsageError("nothing to compare yet: run 'atpg' on the loaded design (more than once)");
-  s.print("%3s  %-44s %6s %6s %9s %9s %8s %7s %8s\n", "#", "state", "points", "chains", "coverage", "+chain",
+  // The state column is as wide as the longest state (plugin methods make it longer), up to 90.
+  int w = 44;
+  for (const auto& r : s.runs) w = std::max(w, static_cast<int>(std::min<std::size_t>(90, r.find("state")->as_string().size())));
+  s.print("%3s  %-*s %6s %6s %9s %9s %8s %7s %8s\n", "#", w, "state", "points", "chains", "coverage", "+chain",
           "patterns", "aborted", "time");
   Json& j = s.result()["runs"] = Json::array();
   for (const auto& r : s.runs) {
     auto num = [&](const char* k) { const auto* v = r.find(k); return v ? v->as_number() : 0.0; };
     std::string state = r.find("state")->as_string();
-    if (state.size() > 44) state = "..." + state.substr(state.size() - 41);
+    if (state.size() > static_cast<std::size_t>(w)) state = "..." + state.substr(state.size() - static_cast<std::size_t>(w) + 3);
     char chain[16] = "-";
     if (const auto* c = r.find("coverage_with_chain_test_pct")) std::snprintf(chain, sizeof chain, "%.2f%%", c->as_number());
-    s.print("%3lld  %-44s %6lld %6lld %8.2f%% %9s %8lld %7lld %7.2fs\n", r.find("n")->as_int(), state.c_str(),
+    s.print("%3lld  %-*s %6lld %6lld %8.2f%% %9s %8lld %7lld %7.2fs\n", r.find("n")->as_int(), w, state.c_str(),
             static_cast<long long>(num("test_points")), static_cast<long long>(num("chains")), num("coverage_pct"),
             chain, static_cast<long long>(num("patterns")), static_cast<long long>(num("aborted")), num("time_s"));
     j.push_back(r);

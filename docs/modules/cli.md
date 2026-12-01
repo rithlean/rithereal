@@ -219,7 +219,10 @@ flowchart TD
   R --> E(["End"])
 ```
 
-## Extension points (for the plugin API)
+## Extension points
+
+The plugin API builds on these: see [plugins.md](plugins.md) for TPI methods, ATPG
+heuristics and fault lists loaded from a shared library (`--plugin`, `plugin FILE`).
 
 Commands and flow steps are entries in registries, not branches in `main`:
 
@@ -231,8 +234,8 @@ Commands and flow steps are entries in registries, not branches in `main`:
   `FlowState`. `rith run --steps mytpi,scan,atpg` then uses it, and `rith help run`
   lists its options. A test registers a step this way.
 
-This is the hook the plugin API will build on (loading registrations from a shared
-library or a Python module); the interface is not frozen yet.
+A plugin adds commands and steps through `plugin::Registry::add_command` and
+`add_flow_step`, which refuse a name that is already taken.
 
 ## `faultsim`
 

@@ -985,7 +985,9 @@ Word valid_mask(std::size_t n) { return n >= 64 ? kAllOnes : (Word{1} << n) - 1;
 
 AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
   AtpgResult res;
-  res.fault_list = cfg.pins ? build_pin_fault_list(nl, *cfg.pins) : build_fault_list(nl, true);
+  res.fault_list = cfg.fault_list ? cfg.fault_list(nl)
+                   : cfg.pins     ? build_pin_fault_list(nl, *cfg.pins)
+                                  : build_fault_list(nl, true);
   const FaultList& fl = res.fault_list;
   const std::size_t nf = fl.faults.size();
   res.faults = nf;
@@ -1007,6 +1009,34 @@ AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
   FaultSimulator sim(nl, fl, cfg.threads);
   std::vector<TestCube> patterns;
   std::vector<Word> pi, st;
+
+  // 0. Tests from a plugin, kept when they are the first to detect a fault.
+  if (cfg.seed_patterns) {
+    std::vector<TestCube> seeds = cfg.seed_patterns(nl, fl);
+    for (const auto& c : seeds)
+      if (c.size() != width)
+        throw NetlistError("seed pattern has " + std::to_string(c.size()) + " values, expected " +
+                           std::to_string(width) + " (inputs then flops)");
+    for (std::size_t b = 0; b < seeds.size() && sim.detected() < nf; b += 64) {
+      const std::size_t n = std::min<std::size_t>(64, seeds.size() - b);
+      for (std::size_t k = b; k < b + n; ++k) {
+        for (auto& v : seeds[k])
+          if (v < 0) v = static_cast<std::int8_t>(rng() & 1);
+        for (const auto& [i, v] : held_pos) seeds[k][i] = v;
+      }
+      pack(seeds, b, n, pis, nflops, pi, st);
+      const std::size_t base = sim.patterns_simulated();
+      sim.simulate_block(pi, st, valid_mask(n));
+      std::vector<char> useful(n, 0);
+      for (std::size_t i = 0; i < nf; ++i) {
+        const auto p = sim.first_detection(i);
+        if (p >= static_cast<std::int64_t>(base) && p < static_cast<std::int64_t>(base + n)) useful[p - base] = 1;
+      }
+      for (std::size_t k = 0; k < n; ++k)
+        if (useful[k]) patterns.push_back(seeds[b + k]);
+    }
+  }
+  res.seed_patterns_kept = patterns.size();
 
   // 1. Random patterns, keeping only those that are the first to detect a fault.
   if (cfg.random_patterns) {
@@ -1036,7 +1066,7 @@ AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
       done += n;
     }
   }
-  res.random_patterns_kept = patterns.size();
+  res.random_patterns_kept = patterns.size() - res.seed_patterns_kept;
 
   // 2. PODEM for every fault still undetected, each test grown by dynamic
   // compaction. Tests are fault-simulated (one at a time with merging, else in
@@ -1091,7 +1121,20 @@ AtpgResult run_atpg(const Netlist& nl, const AtpgConfig& cfg) {
     pending.clear();
     targets.clear();
   };
-  for (std::size_t i = 0; i < nf; ++i) {
+  std::vector<std::size_t> order;
+  if (cfg.fault_order) {
+    std::vector<char> detected(nf, 0);
+    for (std::size_t i = 0; i < nf; ++i) detected[i] = sim.status(i) == FaultStatus::Detected;
+    std::vector<char> seen(nf, 0);
+    for (const std::size_t i : cfg.fault_order(nl, fl, detected))
+      if (i < nf && !seen[i]) seen[i] = 1, order.push_back(i);
+    for (std::size_t i = 0; i < nf; ++i)
+      if (!seen[i]) order.push_back(i);
+  } else {
+    order.resize(nf);
+    for (std::size_t i = 0; i < nf; ++i) order[i] = i;
+  }
+  for (const std::size_t i : order) {
     if (sim.status(i) == FaultStatus::Detected || claimed[i]) continue;
     const auto r = podem.generate(fl.faults[i], pc);
     res.backtracks += r.backtracks;

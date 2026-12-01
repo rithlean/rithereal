@@ -114,6 +114,8 @@ flowchart LR
 | `find(net)` | Gate id by name, or `kNoGate`. |
 | `add_gate()` | `get_or_declare` + `define` for a brand new name. |
 | `set_clock()` | Records a flop's clock net and edge. |
+| `set_async()` | Records a flop's asynchronous clear and preset gates (1 = active). |
+| `async_inputs()` | The input ports that drive clears and presets through buffers and inverters, with the value that keeps them off (`rst_n` -> 1); flops whose control comes from logic are returned as untraced. |
 | `add_output()` | Adds a primary output port pointing at a driver gate; rejects duplicates. |
 | `fanins()` / `fanouts()` | Slices of the CSR arrays (fan-ins also work before finalize). |
 | `count(type)` | How many gates of a type. |

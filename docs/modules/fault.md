@@ -67,7 +67,8 @@ where TetraMAX counts 5,402. A pin fault list counts the same faults TetraMAX do
 | input pin read more than once (a MUX select, a scan flop's SE) | a buffer `<instance>/<pin>` that `elaborate` adds, so the pin is one fault site |
 | pin on a constant (tie cell, `1'b0`) | stuck at the tied value: none, counted as **tied** (untestable). Stuck at the other value: a fault on the constant's stem, or on the pin's branch if the constant fans out, since a broken tie-off is a real defect |
 | clock pin, clock port | none: kept in `clock_pins` |
-| async set/reset pin, and a port that only reaches one | none: counted as **unmodeled** |
+| async set/reset pin | the input of the `$clear` / `$preset` gate it feeds, like any other input pin |
+| a pin no function of the cell reads, and a port that only reaches one | none: counted as **unmodeled** |
 
 For a `.bench` netlist, `gate_pins` makes every gate a cell: an output pin, one input
 pin per fanin, and the ports. c17 then has 25 pins and 50 faults.

@@ -15,6 +15,7 @@
 // unload. It shows a
 // broken chain before any pattern depends on it, and it detects faults on the
 // scan paths that capture patterns cannot (scan enable is off in capture).
+// With asynchronous resets (StilConfig::resets) a reset test comes next.
 //
 // Expected values come from a good-machine simulation of the same netlist.
 // Shift order: the first character of a scan-in string is shifted first, so it
@@ -42,10 +43,17 @@ struct StilConfig {
   std::vector<std::string> cell_names;  // optional, per gate id: the name for ScanCells (instance name)
   std::string period = "100ns";
   bool chain_test = true;           // start with the flush pattern
+  // Inputs that drive asynchronous clears and presets (async_inputs), with the
+  // value that keeps them off; they belong in `hold` too. A reset test follows
+  // the chain test: load every reset flop with the opposite of its reset value,
+  // turn the resets on with the clocks off (the "capture" procedure, no pulse),
+  // and unload the reset values.
+  std::map<std::string, bool> resets;
 };
 
 struct StilSummary {
   std::size_t patterns = 0, chains = 0, longest = 0, clocks = 0;
+  bool reset_test = false;
   std::size_t tester_cycles = 0;  // shift and capture cycles, test_setup included
 };
 

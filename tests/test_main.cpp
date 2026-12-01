@@ -254,7 +254,11 @@ TEST(design_compiler_style_netlist) {
   CHECK(nl.flops().size() == 3);
   CHECK(nl.find("cnt[0]") != rith::kNoGate && nl.gate(nl.find("cnt[0]")).type == rith::GateType::Dff);
   CHECK(nl.gate(nl.find("cnt[0]")).clock == nl.find("clk"));
-  CHECK(nl.warnings.size() == 1 && nl.warnings[0].find("asynchronous") != std::string::npos);
+  CHECK(nl.warnings.empty());
+  // The asynchronous clear of cnt_reg[1] is modelled: RN low clears it.
+  const auto& c1 = nl.gate(nl.find("cnt[1]"));
+  CHECK(c1.async_clear != rith::kNoGate && c1.async_preset == rith::kNoGate);
+  CHECK((rith::async_inputs(nl) == std::map<std::string, bool>{{"rst_n", true}}));
   const auto r = rith::compare_by_simulation(nl, load("dc_style_ref.bench"));
   CHECK(r.equivalent);
   if (!r.equivalent) std::cerr << "  " << r.mismatch << "\n";
@@ -402,12 +406,12 @@ TEST(random_patterns_and_redundant_fault) {
 }
 
 TEST(unobservable_logic_is_left_out) {
-  // In dc_style.v, clk and rst_n have no modelled pins and the half adder's S output
-  // is unconnected, so faults there can never be seen and are counted as unused.
+  // In dc_style.v, clk has no modelled pin and the half adder's S output is
+  // unconnected, so faults there can never be seen and are counted as unused.
   const auto lib = tiny_lib();
   const auto nl = rith::read_netlist_file(kData + "/dc_style.v", &lib);
   const auto fl = rith::build_fault_list(nl);
-  CHECK(fl.unused == 10);  // clk, rst_n, the S net, and the two branches feeding it: 5 x 2
+  CHECK(fl.unused == 8);  // clk, the S net, and the two branches feeding it: 4 x 2
   rith::FaultSimulator sim(nl, fl);
   const auto r = rith::run_random_patterns(sim, 100000, 1, 64);
   CHECK(r.detected == r.faults - 1);  // only the tie-high redundancy in the MUX remains
@@ -712,6 +716,12 @@ TEST(scan_outputs) {
   CHECK(dofile.str().find("add_scan_chains chain1 grp1 test_si1 test_so1") != std::string::npos);
   CHECK(proc.str().find("apply shift 3 ;") != std::string::npos);
   CHECK(report.str().find("DFF_X1 -> SDFF_X1") != std::string::npos);
+  // The asynchronous reset is held off in test_setup and while shifting.
+  CHECK((r.resets == std::map<std::string, bool>{{"rst_n", true}}));
+  CHECK(stil.str().find("\"test_se\" = 1; \"rst_n\" = 1; \"_so\"") != std::string::npos);
+  CHECK(stil.str().find("\"test_se\" = 0; \"rst_n\" = 1; }") != std::string::npos);
+  CHECK(dofile.str().find("add_clocks 1 rst_n") != std::string::npos);
+  CHECK(proc.str().find("force rst_n 1 ;") != std::string::npos);
 }
 
 // ---------------------------------------------------------------------------
@@ -1274,11 +1284,11 @@ TEST(library_cell_pins) {
   CHECK(nl.find("U6/A") == rith::kNoGate);  // read once: no buffer
   CHECK(by_name.at("U6/A").gate != rith::kNoGate && by_name.at("U6/A").pin >= 0);
   CHECK(by_name.at("cnt_reg[1]/CK").clock_of != rith::kNoGate);
-  CHECK(by_name.at("cnt_reg[1]/RN").gate == rith::kNoGate && by_name.at("cnt_reg[1]/RN").clock_of == rith::kNoGate);
+  CHECK(by_name.at("cnt_reg[1]/RN").gate != rith::kNoGate);  // the asynchronous clear is modelled
   CHECK(by_name.at("clk").clock_of != rith::kNoGate);
   // B of U6 is tied to logic 1 through a tie cell.
   const auto fl = rith::build_pin_fault_list(nl, e.cell_pins);
-  CHECK(fl.tied >= 2 && fl.unmodeled >= 2 && fl.clock_pins.size() >= 3);
+  CHECK(fl.tied >= 2 && fl.unmodeled == 0 && fl.clock_pins.size() >= 3);
   // Pin faults on a scan flop's SE and SI pins exist and are single sites.
   CHECK(by_name.at("cnt_reg[0]/SE").gate != rith::kNoGate);
   // The flow on the pin list: every reported detection is real.
@@ -1729,7 +1739,19 @@ StilRun run_stil(const rith::Netlist& nl, const std::string& text, std::uint64_t
       if (c != '0' && c != '1' && c != 'P') throw std::runtime_error("input " + nl.gate(g).name + " not set");
       pi.push_back(c == '1');
     }
-    const auto val = simulate_faulty(nl, pi, st, fault);
+    auto val = simulate_faulty(nl, pi, st, fault);
+    // Asynchronous clears and presets act at once, before anything is measured.
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (std::size_t i = 0; i < nl.flops().size(); ++i) {
+        const auto& g = nl.gate(nl.flops()[i]);
+        rith::Word x = st[i];
+        if (g.async_preset != rith::kNoGate && (val[g.async_preset] & 1)) x = 1;
+        if (g.async_clear != rith::kNoGate && (val[g.async_clear] & 1)) x = 0;
+        if (x != st[i]) st[i] = x, changed = true;
+      }
+      if (changed) val = simulate_faulty(nl, pi, st, fault);
+    }
     for (const auto& [name, d] : nl.outputs()) {
       const char c = wfc.count(name) ? wfc[name] : 'X';
       if (c != 'L' && c != 'H') continue;
@@ -1797,7 +1819,10 @@ void check_stil_round_trip(const rith::Netlist& nl, const rith::TraceResult& tr,
   CHECK(run.mismatches == 0);
   if (run.mismatches) std::cerr << "  " << what << ": " << run.first_mismatch << "\n";
   CHECK(run.compares > r.patterns.size());
-  CHECK(run.loaded.size() == r.patterns.size() + 3);  // two chain-test loads, the patterns, the last unload
+  // Two chain-test loads, the reset test's, the patterns, the last unload.
+  const std::size_t first = sc.resets.empty() ? 2 : 3;
+  CHECK(run.loaded.size() == r.patterns.size() + first + 1);
+  CHECK(sum.reset_test == !sc.resets.empty());
   // After the second flush load, cell k of a chain holds bit L-1-k of the
   // inverted stream (1100...), inverted again where the path to it inverts.
   std::size_t longest = 0;
@@ -1810,9 +1835,9 @@ void check_stil_round_trip(const rith::Netlist& nl, const rith::TraceResult& tr,
       CHECK(run.loaded.size() > 1 && run.loaded[1][flop_pos[c.cells[k].flop]] == want);
     }
   const std::size_t pis = nl.inputs().size();
-  for (std::size_t k = 0; k < r.patterns.size() && k + 2 < run.loaded.size(); ++k)
+  for (std::size_t k = 0; k < r.patterns.size() && k + first < run.loaded.size(); ++k)
     for (std::size_t i = 0; i < nl.flops().size(); ++i) {
-      const bool ok = run.loaded[k + 2][i] == (r.patterns[k][pis + i] == 1);
+      const bool ok = run.loaded[k + first][i] == (r.patterns[k][pis + i] == 1);
       CHECK(ok);
       if (!ok) {
         std::cerr << "  " << what << ": pattern " << k << " loads the wrong value into "
@@ -1845,8 +1870,14 @@ void check_stil_round_trip(const rith::Netlist& nl, const rith::TraceResult& tr,
   // uncollapsed faults the capture patterns miss plus each scan enable branch.
   std::vector<rith::Fault> more = left;
   const rith::GateId se_g = nl.find(sc.se_port);
+  std::set<rith::GateId> async_g;
+  for (rith::GateId ff : nl.flops())
+    for (rith::GateId c : {nl.gate(ff).async_clear, nl.gate(ff).async_preset})
+      if (c != rith::kNoGate) async_g.insert(c);
+  std::size_t async_faults = 0;
   for (const auto& f : rith::build_fault_list(nl, false).faults)
-    if (f.pin >= 0 && nl.fanins(f.gate)[static_cast<std::size_t>(f.pin)] == se_g) more.push_back(f);
+    if ((f.pin >= 0 && nl.fanins(f.gate)[static_cast<std::size_t>(f.pin)] == se_g) || async_g.count(f.gate))
+      more.push_back(f), async_faults += async_g.count(f.gate);
   const auto whole = rith::stil_detects(nl, tr, sc, r.patterns, more);
   std::size_t whole_n = 0, whole_extra = 0;
   for (std::size_t i = 0; i < more.size(); ++i) {
@@ -1862,6 +1893,16 @@ void check_stil_round_trip(const rith::Netlist& nl, const rith::TraceResult& tr,
         return;
       }
     }
+  }
+  // Every fault on a clear or preset is found: stuck on by the chain test or
+  // the capture patterns, stuck off by the reset test.
+  if (!sc.resets.empty()) {
+    std::size_t async_found = 0;
+    for (std::size_t i = left.size(); i < more.size(); ++i) async_found += async_g.count(more[i].gate) && whole[i];
+    CHECK(async_faults > 0 && async_found == async_faults);
+    for (std::size_t i = left.size(); i < more.size(); ++i)
+      if (async_g.count(more[i].gate) && !whole[i])
+        std::cerr << "  " << what << ": not found: " << rith::describe(nl, more[i]) << "\n";
   }
   std::cerr << "  " << what << ": whole-file simulation detects " << whole_n << " of " << more.size() << " ("
             << whole_extra << " beyond the chain test)\n";
@@ -1947,7 +1988,12 @@ TEST(stil_patterns_run_on_the_netlist) {
     rith::StilConfig sc;
     sc.se_port = ins.se_port;
     sc.hold = {{"rst_n", true}};
+    sc.resets = rith::async_inputs(el.netlist);
+    CHECK((sc.resets == std::map<std::string, bool>{{"rst_n", true}}));
     check_stil_round_trip(el.netlist, tr, sc, "dc_style with 2 chains");
+    // Without the reset test, rst_n stuck off goes unseen.
+    sc.resets.clear();
+    check_stil_round_trip(el.netlist, tr, sc, "dc_style with 2 chains, no reset test");
   }
   {
     // Not full scan, or falling-edge flops: refused.
@@ -2006,7 +2052,7 @@ TEST(cli_options_go_anywhere) {
   const auto eq = cli({"stats", "--lib=" + lib, v});
   CHECK(before.code == 0 && after.code == 0 && eq.code == 0);
   CHECK(before.out == after.out && before.out == eq.out);
-  CHECK(has(before.out, "design   counter_dc") && has(before.err, "warning:"));
+  CHECK(has(before.out, "design   counter_dc"));
   // Old positional block count of equiv still works, and so does --blocks.
   const auto e1 = cli({"equiv", kData + "/c17.bench", kData + "/c17.bench", "4"});
   CHECK(e1.code == 0 && has(e1.out, "in 256 random patterns"));

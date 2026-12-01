@@ -39,10 +39,12 @@ TraceResult trace_scan_chains(const Netlist& nl, const TraceConfig& cfg) {
   const auto& ffs = nl.flops();
   long se = -1;
   std::vector<long> tied(ins.size(), -1);
+  const auto resets = async_inputs(nl);
   for (std::size_t i = 0; i < ins.size(); ++i) {
     const std::string& n = nl.gate(ins[i]).name;
     if (n == cfg.se_port) se = static_cast<long>(i);
     if (auto it = cfg.tie.find(n); it != cfg.tie.end()) tied[i] = it->second;
+    else if (auto a = resets.find(n); a != resets.end()) tied[i] = a->second;  // async resets off
   }
   if (se < 0) throw std::runtime_error("scan enable '" + cfg.se_port + "' is not an input of the design");
 

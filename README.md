@@ -165,6 +165,7 @@ build/rith atpg design.bench --plain                  # plain PODEM, without the
 build/rith atpg design.bench --no-sat                 # no SAT stage (--sat-conflicts N sets its limit)
 build/rith atpg design.v --lib cells.lib --faults pins   # faults on cell pins, TetraMAX classes and test coverage
 build/rith --lib cells.lib atpg scanned.v --tie rst_n=1 --stil patterns.stil   # tester patterns
+build/rith --lib cells.lib atpg scanned.v --stil p.stil --testbench p_tb.v      # + Verilog testbench
 ```
 
 With `--stil`, the scan chains are traced from the netlist (any tool's scan insertion),
@@ -176,6 +177,19 @@ capture cannot see, are credited to the chain test by a three-valued sequential 
 simulation of its cycles. A STIL interpreter in the tests runs the file cycle by cycle on the netlist,
 through the real scan multiplexers, and every compare must pass. See
 [docs/modules/stil.md](docs/modules/stil.md).
+
+With `--testbench`, the same patterns are also written as a Verilog testbench, for an
+independent sign-off check in any simulator with the library's own cell models:
+
+```sh
+iverilog -o tb.vvp p_tb.v scanned.v cells.v && vvp tb.vvp           # Icarus
+vcs -full64 p_tb.v scanned.v -v cells.v -R                           # VCS
+```
+
+It applies exactly the STIL file's cycles (chain test, reset test, then each pattern's
+load, capture and unload), names the step, chain and cell of every mismatch, and ends
+with `PASS` or `FAIL`. `+chain_only` stops after the chain test. CI simulates it in
+Icarus on ISCAS'89 circuits with one to sixteen chains (`tests/sim/check_testbench.sh`).
 
 - Random patterns go first and are kept only when they are the first to detect a fault.
   PODEM (Goel, 1981) then targets each fault still undetected: decisions only on inputs and

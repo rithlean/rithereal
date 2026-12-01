@@ -31,6 +31,18 @@ Netlist load_netlist(Session& s, const std::string& path) {
   return nl;
 }
 
+std::vector<TestbenchPort> testbench_ports(const Design& d) {
+  std::vector<TestbenchPort> r;
+  for (const auto& p : d.ports) {
+    TestbenchPort t;
+    t.name = p.name;
+    t.input = p.dir == PortDir::Input;
+    if (p.range) t.vector = true, t.msb = p.range->msb, t.lsb = p.range->lsb;
+    r.push_back(t);
+  }
+  return r;
+}
+
 Loaded from_elaboration(const Design& d, Elaboration e) {
   Loaded l;
   l.nl = std::move(e.netlist);
@@ -38,6 +50,7 @@ Loaded from_elaboration(const Design& d, Elaboration e) {
   for (std::size_t i = 0; i < e.flop_of_instance.size(); ++i)
     if (e.flop_of_instance[i] != kNoGate) l.inst_of[e.flop_of_instance[i]] = d.instances[i].name;
   l.cell_pins = std::move(e.cell_pins);
+  l.ports = testbench_ports(d);
   return l;
 }
 
@@ -50,6 +63,8 @@ Loaded load_with_cells(Session& s, const std::string& in) {
   }
   Loaded l;
   l.nl = load_netlist(s, in);
+  // The module's ports as declared, so a testbench connects buses as buses.
+  if (is_verilog(in)) l.ports = testbench_ports(read_verilog_design_file(in));
   return l;
 }
 
@@ -624,10 +639,12 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
   // STIL patterns: find the chains, and hold scan enable off in capture.
   TraceConfig tc;
   TraceResult tr;
-  const bool chains = !req.stil_file.empty() || req.through_chains;
+  const bool chains = !req.stil_file.empty() || !req.testbench_file.empty() || req.through_chains;
   if (chains) {
     tr = find_chains(nl, req.chains, tc);
-    if (tr.chains.empty()) throw std::runtime_error("--stil: no scan chains found from scan enable " + tc.se_port);
+    if (tr.chains.empty())
+      throw std::runtime_error(std::string(req.stil_file.empty() && !req.testbench_file.empty() ? "--testbench" : "--stil") +
+                               ": no scan chains found from scan enable " + tc.se_port);
     cfg.hold[tc.se_port] = !tc.se_active_high;
   }
   // Asynchronous resets: held off in capture (unless --tie says otherwise); the
@@ -778,6 +795,15 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
               tc.se_port.c_str());
       st["chains"] = tr.chains.size();
     }
+    if (!req.testbench_file.empty()) {
+      TestbenchConfig tb;
+      tb.ports = loaded.ports;
+      write_text_file(s, req.testbench_file,
+                      [&](std::ostream& o) { write_verilog_testbench(o, nl, tr, r.patterns, sc, tb); });
+      s.print("testbench     %s: Verilog, the same cycles as the STIL patterns (simulate with the netlist)\n",
+              req.testbench_file.c_str());
+      j["testbench"] = req.testbench_file;
+    }
     // Faults on the scan paths: the capture patterns cannot see them (scan
     // enable is off), the chain test can.
     std::vector<Fault> left;
@@ -895,6 +921,7 @@ int cmd_atpg(Session& s, const Args& a) {
   req.cfg = atpg_config(a);
   req.patterns_file = a.text("-o");
   req.stil_file = a.text("--stil");
+  req.testbench_file = a.text("--testbench");
   req.chains = chain_search(a);
   req.show_aborted = a.count("--show-aborted", 0);
   req.show_chain_left = a.has("--show-chain-left");
@@ -979,17 +1006,21 @@ void add_builtin_commands() {
   register_command(
       {"atpg", "[<netlist>]", "stuck-at test generation (random + PODEM + SAT)",
        "With no netlist, works on the design loaded with 'load'. Full-scan view: every flop is a scan cell. With --stil the chains are traced from the scan enable and the "
-       "patterns are written as STIL, starting with a chain test.",
+       "patterns are written as STIL, starting with a chain test. --testbench writes the same patterns as a Verilog "
+       "testbench, to check them on the netlist in any simulator (Icarus, VCS) with the library's cell models.",
        "dft", 0, 1,
        concat(atpg_engine_options(),
               concat({{"-o", "FILE", "write the patterns in rith's own format", "", false, {"--output"}},
-                      {"--stil", "FILE", "write STIL patterns through the scan chains", "", false, {}}},
+                      {"--stil", "FILE", "write STIL patterns through the scan chains", "", false, {}},
+                      {"--testbench", "FILE", "write a Verilog testbench that applies the same cycles (chain test, "
+                       "reset test, patterns) to the netlist in a simulator", "", false, {}}},
                      concat(chain_search_options(),
                             {{"--show-chain-left", "", "with --stil: list faults the chain test does not catch", "",
                               false, {}},
                              {"--trace", "FAULT", "explain PODEM on one fault, e.g. \"11 SA0\"", "", false, {}}}))),
        {"rith atpg s9234.bench --show-aborted 3 -o s9234.pat",
         "rith atpg s9234_scan.v --lib cells.lib --stil s9234.stil --tie rst_n=1",
+        "rith atpg s9234_scan.v --lib cells.lib --stil s9234.stil --testbench s9234_tb.v",
         "rith atpg c17.bench --trace \"11 SA0\""},
        cmd_atpg});
 }

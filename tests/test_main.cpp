@@ -28,6 +28,7 @@
 #include "rith/sim.hpp"
 #include "rith/stil.hpp"
 #include "rith/testability.hpp"
+#include "rith/testbench.hpp"
 #include "rith/tpi.hpp"
 
 namespace {
@@ -1973,6 +1974,32 @@ TEST(stil_patterns_run_on_the_netlist) {
     // TetraMAX's procedure names and clock handling.
     CHECK(os.str().find("\"capture_clk\" {") != std::string::npos);
     CHECK(os.str().find("\"_pi\" = '\"clk\" + ") != std::string::npos);
+    // The Verilog testbench applies the program the STIL file holds: one
+    // load_unload per STIL load, one capture per STIL capture.
+    {
+      const auto prog = rith::scan_program(nl, tr, {}, sc);
+      std::ostringstream tb;
+      rith::TestbenchConfig tc2;
+      tc2.module = "dut_mod";
+      const auto sum = rith::write_verilog_testbench(tb, nl, tr, {}, sc, tc2);
+      CHECK(sum.chains == 2 && sum.tester_cycles == prog.summary.tester_cycles);
+      auto count = [](const std::string& text, const std::string& what) {
+        std::size_t n = 0;
+        for (auto p = text.find(what); p != std::string::npos; p = text.find(what, p + 1)) ++n;
+        return n;
+      };
+      std::size_t loads = 0;
+      for (const auto& st : prog.steps) loads += st.kind == rith::ScanStep::Load;
+      CHECK(loads == count(os.str(), "Call \"load_unload\"") && loads == count(tb.str(), "    load_unload;\n"));
+      CHECK(count(tb.str(), "    capture(") == prog.steps.size() - loads);
+      CHECK(tb.str().find("module dut_mod_rith_tb;") != std::string::npos);
+      CHECK(tb.str().find("  dut_mod dut (") != std::string::npos);
+      CHECK(tb.str().find("chain_only") != std::string::npos);
+      // A port the netlist does not have is refused.
+      tc2.ports = {{"nope", true, false, 0, 0}};
+      std::ostringstream bad;
+      CHECK_THROWS(rith::write_verilog_testbench(bad, nl, tr, {}, sc, tc2), "is not a port");
+    }
   }
   {
     // A library netlist through rith's own scan insertion, two chains.

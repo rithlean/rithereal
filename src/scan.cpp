@@ -440,6 +440,10 @@ ScanResult insert_scan(Design& d, const Library& lib, const ScanConfig& cfg) {
       r.chains.push_back(std::move(ch));
     }
   }
+  try {
+    r.resets = async_inputs(elaborate(d, &lib).netlist);
+  } catch (const std::exception&) {  // the checks that follow report what is wrong
+  }
   return r;
 }
 
@@ -562,12 +566,14 @@ ScanCheck verify_shift(const Elaboration& after, const ScanResult& r, std::uint6
   }
 
   std::mt19937_64 rng(seed);
+  const auto resets = async_inputs(nl);
   std::vector<Word> pi(nl.inputs().size()), st(nl.flops().size());
   for (auto& w : st) w = rng();
   const std::size_t cycles = longest + 3;
   for (std::size_t t = 0; t < cycles; ++t) {
     for (auto& w : pi) w = rng();
     pi[in_idx.at(r.se_port)] = kAllOnes;
+    for (const auto& [n, v] : resets) pi[in_idx.at(n)] = v ? kAllOnes : 0;  // async resets off
     for (auto& s : cs) s.hist.push_back(pi[s.si]);
     const auto v = simulate(nl, pi, st);
     for (std::size_t c = 0; c < cs.size(); ++c) {

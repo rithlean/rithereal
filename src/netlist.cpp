@@ -122,6 +122,13 @@ void Netlist::set_clock(GateId flop, GateId clock, bool falling_edge) {
   g.falling_edge = falling_edge;
 }
 
+void Netlist::set_async(GateId flop, GateId clear, GateId preset) {
+  Gate& g = gates_.at(flop);
+  if (g.type != GateType::Dff) throw NetlistError("'" + g.name + "' is not a flop");
+  g.async_clear = clear;
+  g.async_preset = preset;
+}
+
 void Netlist::add_output(std::string port, GateId driver) {
   if (finalized_) throw NetlistError("netlist is finalized");
   for (const auto& [n, d] : outputs_)
@@ -214,6 +221,29 @@ void Netlist::finalize() {
   }
   depth_ = 0;
   for (auto l : levels_) depth_ = std::max(depth_, l);
+}
+
+std::map<std::string, bool> async_inputs(const Netlist& nl, std::vector<GateId>* untraced) {
+  std::map<std::string, bool> res;
+  std::map<std::string, bool> conflict;
+  for (GateId ff : nl.flops()) {
+    bool ok = true;
+    for (GateId c : {nl.gate(ff).async_clear, nl.gate(ff).async_preset}) {
+      if (c == kNoGate) continue;
+      bool inv = false;  // the input's value that makes c 0
+      GateId g = c;
+      while (nl.gate(g).type == GateType::Buf || nl.gate(g).type == GateType::Not) {
+        if (nl.gate(g).type == GateType::Not) inv = !inv;
+        g = nl.fanins(g)[0];
+      }
+      if (nl.gate(g).type != GateType::Input) { ok = false; continue; }
+      auto [it, fresh] = res.emplace(nl.gate(g).name, inv);
+      if (!fresh && it->second != inv) { conflict[it->first] = true; ok = false; }
+    }
+    if (!ok && untraced) untraced->push_back(ff);
+  }
+  for (const auto& [n, x] : conflict) res.erase(n);
+  return res;
 }
 
 }  // namespace rith

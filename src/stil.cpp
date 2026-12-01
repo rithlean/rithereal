@@ -43,6 +43,60 @@ GateId clock_input(const Netlist& nl, GateId ff, bool& inverted) {
 constexpr std::size_t kFlushLoads = 2;
 char flush_bit(std::size_t load, std::size_t t) { return ((t % 4) < 2) == (load == 0) ? '0' : '1'; }
 
+// Flops with an asynchronous clear or preset: position in nl.flops() and the gates.
+struct AsyncFlop {
+  std::size_t pos;
+  GateId clear, preset;
+};
+std::vector<AsyncFlop> async_flops(const Netlist& nl) {
+  std::vector<AsyncFlop> r;
+  for (std::size_t i = 0; i < nl.flops().size(); ++i) {
+    const Gate& g = nl.gate(nl.flops()[i]);
+    if (g.async_clear != kNoGate || g.async_preset != kNoGate) r.push_back({i, g.async_clear, g.async_preset});
+  }
+  return r;
+}
+
+// The reset test: inputs as in capture with the resets on (clocks and scan
+// enable off), and a load that puts every reset flop at the opposite of its
+// reset value (a flop with both is loaded 1: clear wins).
+struct ResetTest {
+  TestCube cube;
+  std::vector<int> pis;
+};
+ResetTest reset_test(const Netlist& nl, const StilConfig& cfg, const std::vector<int>& fixed,
+                     const std::vector<char>& is_clock, GateId se) {
+  const std::size_t pis = nl.inputs().size();
+  ResetTest t{TestCube(pis + nl.flops().size(), 0), std::vector<int>(pis, 0)};
+  for (std::size_t i = 0; i < pis; ++i) {
+    const GateId g = nl.inputs()[i];
+    if (fixed[i] >= 0) t.pis[i] = fixed[i];
+    if (auto it = cfg.resets.find(nl.gate(g).name); it != cfg.resets.end()) t.pis[i] = !it->second;
+    if (g == se) t.pis[i] = cfg.se_active_high ? 0 : 1;
+    if (is_clock[g]) t.pis[i] = 0;
+  }
+  for (const auto& a : async_flops(nl)) t.cube[pis + a.pos] = a.clear != kNoGate ? 1 : 0;
+  for (std::size_t i = 0; i < pis; ++i) t.cube[i] = static_cast<std::int8_t>(t.pis[i]);
+  return t;
+}
+
+// Good-machine values with the clears and presets acting on `st` until it settles.
+std::vector<Word> simulate_settled(const Netlist& nl, const std::vector<Word>& pi, std::vector<Word>& st) {
+  const auto af = async_flops(nl);
+  for (std::size_t round = 0;; ++round) {
+    auto v = simulate(nl, pi, st);
+    bool changed = false;
+    for (const auto& a : af) {
+      Word x = st[a.pos];
+      if (a.preset != kNoGate) x |= v[a.preset];
+      if (a.clear != kNoGate) x &= ~v[a.clear];
+      if (x != st[a.pos]) st[a.pos] = x, changed = true;
+    }
+    if (!changed) return v;
+    if (round > nl.flops().size()) throw std::runtime_error("asynchronous set/reset does not settle");
+  }
+}
+
 }  // namespace
 
 StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const TraceResult& tr,
@@ -174,8 +228,10 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
   capture_proc("capture", false);
   if (!tr.chains.empty()) {
     out << "  \"load_unload\" {\n    W \"_default_WFT_\";\n";
-    out << "    C { " << (clk_names.empty() ? "" : "\"_clk\" = " + clk0 + "; ") << q(cfg.se_port) << " = " << se_on
-        << "; \"_po\" = " << poX << "; }\n";
+    // Scan enable on and the asynchronous resets off while shifting.
+    out << "    C { " << (clk_names.empty() ? "" : "\"_clk\" = " + clk0 + "; ") << q(cfg.se_port) << " = " << se_on << ";";
+    for (const auto& [name, v] : cfg.resets) out << " " << q(name) << " = " << (v ? 1 : 0) << ";";
+    out << " \"_po\" = " << poX << "; }\n";
     out << "    Shift { V { \"_si\" = " << std::string(si_names.size(), '#') << "; \"_so\" = "
         << std::string(so_names.size(), '#') << ";" << (clk_names.empty() ? "" : " \"_clk\" = " + clkP + ";")
         << " } }\n  }\n";
@@ -251,6 +307,32 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
     }
   }
   std::vector<Word> pi(pis), st(nflops);
+  if (!cfg.resets.empty() && !tr.chains.empty()) {
+    std::vector<char> is_clock(nl.size(), 0);
+    for (GateId c : clock_set) is_clock[c] = 1;
+    const auto rt = reset_test(nl, cfg, fixed, is_clock, se);
+    out << "  \"reset test\": ";
+    load_unload(&rt.cube);
+    for (std::size_t i = 0; i < pis; ++i) pi[i] = rt.pis[i] ? 1 : 0;
+    for (std::size_t i = 0; i < nflops; ++i) st[i] = rt.cube[pis + i] ? 1 : 0;
+    const auto val = simulate_settled(nl, pi, st);
+    std::string piv, pov;
+    for (std::size_t i : pi_index) piv += static_cast<char>('0' + (pi[i] & 1));
+    for (const auto& [name, d] : nl.outputs()) pov += (val[d] & 1) ? 'H' : 'L';
+    out << "  Call \"capture\" { \"_pi\" = " << piv << "; \"_po\" = " << pov << "; }\n";
+    sum.tester_cycles += 1;
+    sum.reset_test = true;
+    for (std::size_t i = 0; i < tr.chains.size(); ++i) {
+      const auto& c = tr.chains[i];
+      const std::size_t n = c.cells.size();
+      std::string u(longest, 'X');
+      for (std::size_t t = 0; t < n; ++t) {
+        const auto& cell = c.cells[n - 1 - t];
+        u[t] = ((st[flop_pos[cell.flop]] & 1) != (c.so_inverted != cell.inverted)) ? 'H' : 'L';
+      }
+      unload[i] = u;
+    }
+  }
   for (std::size_t k = 0; k < patterns.size(); ++k) {
     const auto& p = patterns[k];
     if (p.size() != pis + nflops) throw std::runtime_error("pattern " + std::to_string(k) + " has the wrong width");
@@ -265,7 +347,7 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
       pi[i] = v ? 1 : 0;
     }
     for (std::size_t i = 0; i < nflops; ++i) st[i] = p[pis + i] ? 1 : 0;
-    const auto val = simulate(nl, pi, st);
+    const auto val = simulate_settled(nl, pi, st);
     out << "  \"pattern " << k << "\": ";
     load_unload(&p);
     std::string piv, pov;
@@ -285,7 +367,7 @@ StilSummary write_stil_patterns(std::ostream& out, const Netlist& nl, const Trac
       unload[i] = s;
     }
   }
-  if ((!patterns.empty() || cfg.chain_test) && !tr.chains.empty()) {
+  if ((!patterns.empty() || cfg.chain_test || sum.reset_test) && !tr.chains.empty()) {
     out << "  \"end\": ";
     load_unload(nullptr);
   }
@@ -317,6 +399,7 @@ std::vector<char> chain_test_detects(const Netlist& nl, const TraceResult& tr, c
   std::vector<char> det(faults.size(), 0);
   if (tr.chains.empty()) return det;
   const std::size_t pis = nl.inputs().size(), nflops = nl.flops().size(), N = nl.size();
+  const auto af = async_flops(nl);
   std::size_t longest = 0;
   for (const auto& c : tr.chains) longest = std::max(longest, c.cells.size());
   std::vector<std::size_t> input_pos(N, SIZE_MAX);
@@ -363,52 +446,66 @@ std::vector<char> chain_test_detects(const Netlist& nl, const TraceResult& tr, c
     };
     std::vector<V3> val(N), state(nflops);  // state starts X in every lane
     // step < 0: the scan-ins carry the next pattern's data, taken as X.
+    // Asynchronous clears and presets act on the state as soon as they are on.
+    auto settle = [&] {
+      bool changed = false;
+      for (const auto& a : af) {
+        V3 x = state[a.pos];
+        if (a.preset != kNoGate) x = {x.one | val[a.preset].one, x.zero & val[a.preset].zero};
+        if (a.clear != kNoGate) x = {x.one & val[a.clear].zero, x.zero | val[a.clear].one};
+        if (x.one != state[a.pos].one || x.zero != state[a.pos].zero) state[a.pos] = x, changed = true;
+      }
+      return changed;
+    };
     auto evaluate = [&](long step) {
-      for (std::size_t i = 0; i < pis; ++i) val[nl.inputs()[i]] = v3_const(base[i]);
-      for (std::size_t c = 0; c < si_pos.size(); ++c)
-        val[nl.inputs()[si_pos[c]]] =
-            step < 0 ? V3{}
-                     : v3_const(flush_bit(static_cast<std::size_t>(step) / longest,
-                                          static_cast<std::size_t>(step) % longest) == '1');
-      for (std::size_t i = 0; i < nflops; ++i) val[nl.flops()[i]] = state[i];
-      for (GateId g : nl.topo_order()) {
-        const GateType t = nl.gate(g).type;
-        const auto fi = nl.fanins(g);
-        auto in = [&](std::size_t i) { return pin_value(g, i, val[fi[i]]); };
-        V3 r;
-        switch (t) {
-          case GateType::Input:
-          case GateType::Dff: r = val[g]; break;
-          case GateType::Const0: r = v3_const(false); break;
-          case GateType::Const1: r = v3_const(true); break;
-          case GateType::Buf: r = in(0); break;
-          case GateType::Not: r = v3_not(in(0)); break;
-          case GateType::And:
-          case GateType::Nand:
-            r = v3_const(true);
-            for (std::size_t i = 0; i < fi.size(); ++i) r = v3_and(r, in(i));
-            if (t == GateType::Nand) r = v3_not(r);
-            break;
-          case GateType::Or:
-          case GateType::Nor:
-            r = v3_const(false);
-            for (std::size_t i = 0; i < fi.size(); ++i) r = v3_or(r, in(i));
-            if (t == GateType::Nor) r = v3_not(r);
-            break;
-          case GateType::Xor:
-          case GateType::Xnor:
-            r = v3_const(false);
-            for (std::size_t i = 0; i < fi.size(); ++i) r = v3_xor(r, in(i));
-            if (t == GateType::Xnor) r = v3_not(r);
-            break;
-          case GateType::Mux2: {
-            const V3 s = in(0), a = in(1), b = in(2);
-            r = v3_or(v3_or(v3_and(v3_not(s), a), v3_and(s, b)), v3_and(a, b));
-            break;
+      for (std::size_t round = 0; round <= nflops; ++round) {
+        for (std::size_t i = 0; i < pis; ++i) val[nl.inputs()[i]] = v3_const(base[i]);
+        for (std::size_t c = 0; c < si_pos.size(); ++c)
+          val[nl.inputs()[si_pos[c]]] =
+              step < 0 ? V3{}
+                       : v3_const(flush_bit(static_cast<std::size_t>(step) / longest,
+                                            static_cast<std::size_t>(step) % longest) == '1');
+        for (std::size_t i = 0; i < nflops; ++i) val[nl.flops()[i]] = state[i];
+        for (GateId g : nl.topo_order()) {
+          const GateType t = nl.gate(g).type;
+          const auto fi = nl.fanins(g);
+          auto in = [&](std::size_t i) { return pin_value(g, i, val[fi[i]]); };
+          V3 r;
+          switch (t) {
+            case GateType::Input:
+            case GateType::Dff: r = val[g]; break;
+            case GateType::Const0: r = v3_const(false); break;
+            case GateType::Const1: r = v3_const(true); break;
+            case GateType::Buf: r = in(0); break;
+            case GateType::Not: r = v3_not(in(0)); break;
+            case GateType::And:
+            case GateType::Nand:
+              r = v3_const(true);
+              for (std::size_t i = 0; i < fi.size(); ++i) r = v3_and(r, in(i));
+              if (t == GateType::Nand) r = v3_not(r);
+              break;
+            case GateType::Or:
+            case GateType::Nor:
+              r = v3_const(false);
+              for (std::size_t i = 0; i < fi.size(); ++i) r = v3_or(r, in(i));
+              if (t == GateType::Nor) r = v3_not(r);
+              break;
+            case GateType::Xor:
+            case GateType::Xnor:
+              r = v3_const(false);
+              for (std::size_t i = 0; i < fi.size(); ++i) r = v3_xor(r, in(i));
+              if (t == GateType::Xnor) r = v3_not(r);
+              break;
+            case GateType::Mux2: {
+              const V3 s = in(0), a = in(1), b = in(2);
+              r = v3_or(v3_or(v3_and(v3_not(s), a), v3_and(s, b)), v3_and(a, b));
+              break;
+            }
+            default: r = {}; break;
           }
-          default: r = {}; break;
+          val[g] = v3_force(r, s0[g], s1[g]);
         }
-        val[g] = v3_force(r, s0[g], s1[g]);
+        if (!settle()) break;
       }
     };
     auto clock = [&] {
@@ -444,6 +541,7 @@ std::vector<char> stil_detects(const Netlist& nl, const TraceResult& tr, const S
   std::vector<char> det(faults.size(), 0);
   if (tr.chains.empty() || faults.empty()) return det;
   const std::size_t pis = nl.inputs().size(), nflops = nl.flops().size(), N = nl.size();
+  const auto af = async_flops(nl);
   std::size_t longest = 0;
   for (const auto& c : tr.chains) longest = std::max(longest, c.cells.size());
   std::vector<std::size_t> input_pos(N, SIZE_MAX), flop_pos(N, SIZE_MAX);
@@ -471,6 +569,15 @@ std::vector<char> stil_detects(const Netlist& nl, const TraceResult& tr, const S
     for (const auto& [name, drv] : nl.outputs())
       if (name == c.so_port) d = drv;
     so_driver.push_back(d);
+  }
+  ResetTest rt;
+  std::vector<std::pair<std::size_t, bool>> reset_off;  // input position, value while shifting
+  if (!cfg.resets.empty()) {
+    rt = reset_test(nl, cfg, fixed, is_clock, se);
+    for (const auto& [name, v] : cfg.resets) {
+      const GateId g = nl.find(name);
+      if (g != kNoGate && input_pos[g] != SIZE_MAX) reset_off.emplace_back(input_pos[g], v);
+    }
   }
   // The capture-cycle input values of pattern k, as write_stil_patterns forces them.
   auto capture_pis = [&](const TestCube& p) {
@@ -513,47 +620,61 @@ std::vector<char> stil_detects(const Netlist& nl, const TraceResult& tr, const S
     };
     std::vector<V3> val(N), state(nflops);  // power-up: X
     std::vector<V3> in(pis);
+    // Asynchronous clears and presets act on the state as soon as they are on.
+    auto settle = [&] {
+      bool changed = false;
+      for (const auto& a : af) {
+        V3 x = state[a.pos];
+        if (a.preset != kNoGate) x = {x.one | val[a.preset].one, x.zero & val[a.preset].zero};
+        if (a.clear != kNoGate) x = {x.one & val[a.clear].zero, x.zero | val[a.clear].one};
+        if (x.one != state[a.pos].one || x.zero != state[a.pos].zero) state[a.pos] = x, changed = true;
+      }
+      return changed;
+    };
     auto evaluate = [&] {
-      for (std::size_t i = 0; i < pis; ++i) val[nl.inputs()[i]] = in[i];
-      for (std::size_t i = 0; i < nflops; ++i) val[nl.flops()[i]] = state[i];
-      for (GateId g : nl.topo_order()) {
-        const GateType t = nl.gate(g).type;
-        const auto fi = nl.fanins(g);
-        auto inp = [&](std::size_t i) { return pin_value(g, i, val[fi[i]]); };
-        V3 r;
-        switch (t) {
-          case GateType::Input:
-          case GateType::Dff: r = val[g]; break;
-          case GateType::Const0: r = v3_const(false); break;
-          case GateType::Const1: r = v3_const(true); break;
-          case GateType::Buf: r = inp(0); break;
-          case GateType::Not: r = v3_not(inp(0)); break;
-          case GateType::And:
-          case GateType::Nand:
-            r = v3_const(true);
-            for (std::size_t i = 0; i < fi.size(); ++i) r = v3_and(r, inp(i));
-            if (t == GateType::Nand) r = v3_not(r);
-            break;
-          case GateType::Or:
-          case GateType::Nor:
-            r = v3_const(false);
-            for (std::size_t i = 0; i < fi.size(); ++i) r = v3_or(r, inp(i));
-            if (t == GateType::Nor) r = v3_not(r);
-            break;
-          case GateType::Xor:
-          case GateType::Xnor:
-            r = v3_const(false);
-            for (std::size_t i = 0; i < fi.size(); ++i) r = v3_xor(r, inp(i));
-            if (t == GateType::Xnor) r = v3_not(r);
-            break;
-          case GateType::Mux2: {
-            const V3 sl = inp(0), a = inp(1), b = inp(2);
-            r = v3_or(v3_or(v3_and(v3_not(sl), a), v3_and(sl, b)), v3_and(a, b));
-            break;
+      for (std::size_t round = 0; round <= nflops; ++round) {
+        for (std::size_t i = 0; i < pis; ++i) val[nl.inputs()[i]] = in[i];
+        for (std::size_t i = 0; i < nflops; ++i) val[nl.flops()[i]] = state[i];
+        for (GateId g : nl.topo_order()) {
+          const GateType t = nl.gate(g).type;
+          const auto fi = nl.fanins(g);
+          auto inp = [&](std::size_t i) { return pin_value(g, i, val[fi[i]]); };
+          V3 r;
+          switch (t) {
+            case GateType::Input:
+            case GateType::Dff: r = val[g]; break;
+            case GateType::Const0: r = v3_const(false); break;
+            case GateType::Const1: r = v3_const(true); break;
+            case GateType::Buf: r = inp(0); break;
+            case GateType::Not: r = v3_not(inp(0)); break;
+            case GateType::And:
+            case GateType::Nand:
+              r = v3_const(true);
+              for (std::size_t i = 0; i < fi.size(); ++i) r = v3_and(r, inp(i));
+              if (t == GateType::Nand) r = v3_not(r);
+              break;
+            case GateType::Or:
+            case GateType::Nor:
+              r = v3_const(false);
+              for (std::size_t i = 0; i < fi.size(); ++i) r = v3_or(r, inp(i));
+              if (t == GateType::Nor) r = v3_not(r);
+              break;
+            case GateType::Xor:
+            case GateType::Xnor:
+              r = v3_const(false);
+              for (std::size_t i = 0; i < fi.size(); ++i) r = v3_xor(r, inp(i));
+              if (t == GateType::Xnor) r = v3_not(r);
+              break;
+            case GateType::Mux2: {
+              const V3 sl = inp(0), a = inp(1), b = inp(2);
+              r = v3_or(v3_or(v3_and(v3_not(sl), a), v3_and(sl, b)), v3_and(a, b));
+              break;
+            }
+            default: r = {}; break;
           }
-          default: r = {}; break;
+          val[g] = v3_force(r, s0[g], s1[g]);
         }
-        val[g] = v3_force(r, s0[g], s1[g]);
+        if (!settle()) break;
       }
     };
     auto clock = [&] {
@@ -575,6 +696,7 @@ std::vector<char> stil_detects(const Netlist& nl, const TraceResult& tr, const S
       for (std::size_t t = 0; t < longest; ++t) {
         for (std::size_t i = 0; i < pis; ++i) in[i] = v3_const(cur[i]);
         in[input_pos[se]] = v3_const(se_on);
+        for (const auto& [i, v] : reset_off) in[i] = v3_const(v);
         for (std::size_t c = 0; c < si_pos.size(); ++c) in[si_pos[c]] = v3_const(bit(c, t));
         evaluate();
         if (compare_out)
@@ -589,6 +711,14 @@ std::vector<char> stil_detects(const Netlist& nl, const TraceResult& tr, const S
         load(have, [&](std::size_t, std::size_t t) { return flush_bit(j, t) == '1'; });
         have = true;
       }
+    if (!cfg.resets.empty()) {  // the reset test: load, resets on with no clock, compare outputs
+      load(have, [&](std::size_t c, std::size_t t) { return si_bit(c, t, &rt.cube); });
+      cur = rt.pis;
+      for (std::size_t i = 0; i < pis; ++i) in[i] = v3_const(cur[i]);
+      evaluate();
+      for (const auto& [name, d] : nl.outputs()) compare(d);
+      have = true;
+    }
     for (const auto& p : patterns) {
       load(have, [&](std::size_t c, std::size_t t) { return si_bit(c, t, &p); });
       cur = capture_pis(p);

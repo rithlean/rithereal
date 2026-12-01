@@ -293,11 +293,11 @@ faults, and its test coverage:
 
 | Class | rith puts here |
 |---|---|
-| DS (detected by simulation) | detected by a capture pattern, the chain test, or while shifting the patterns ([STIL](stil.md)) |
+| DS (detected by simulation) | detected by a capture pattern, the chain test, the reset test, or while shifting the patterns ([STIL](stil.md)) |
 | DI (detected by implication) | clock pins and clock ports of cells on a traced chain: if one were stuck, shifting would fail |
 | UD (undetectable) | proved redundant with no held input; tie-offs; logic no output or flop sees |
 | AU (ATPG untestable) | proved untestable only with the held inputs (`--tie`, scan enable off in capture): SAT checks each such fault again without them |
-| ND (not detected) | aborted; pins the model leaves out (async set/reset) |
+| ND (not detected) | aborted; pins no cell function reads |
 
 **Test coverage** is (DS + DI) / (all − UD), TetraMAX's default (no credit for AU or
 partly detected faults). **Fault coverage** is (DS + DI) / all.
@@ -311,8 +311,8 @@ test coverage 100.00% (DS + DI over all but UD), fault coverage 98.76%
 How close this is to TetraMAX: the classes are the same idea, not the same algorithm.
 TetraMAX finds some UD faults structurally (tied, blocked) and others by ATPG, and
 decides AU with its own constraint handling; rith decides by proof (PODEM or SAT) with
-and without the held inputs. Async set/reset pins are not in rith's model, so their
-faults are ND here while TetraMAX can detect some of them.
+and without the held inputs. An async reset pin stuck on is found by the capture
+patterns and the chain test; stuck off, by the STIL reset test.
 
 ## Held inputs
 
@@ -322,6 +322,8 @@ with those inputs already set, so it never decides on them; the SAT formula gets
 clause for each; random patterns get the values too. A test is found exactly when one
 exists with those values (checked against brute force on 120 random circuits). With
 `--stil` the scan enable is held off automatically; see [STIL patterns](stil.md).
+`rith atpg` also holds every asynchronous reset input off (`async_inputs`), unless a
+`--tie` names it; a reset that comes from logic rather than an input gets a warning.
 
 ## Choices the paper leaves open
 
@@ -346,8 +348,6 @@ encoding (no excitation, half of the difference clause, half of the MUX, no
 observation stop): each one makes it fail.
 
 ## Known limits
-
-- With `--faults pins`, faults on async set/reset pins are ND (not modeled).
 
 - Merging is greedy: it picks extra faults in fault-list order. Smarter choices (faults
   near the bits already set, or faults that conflict with few others) can save more

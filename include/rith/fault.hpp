@@ -32,7 +32,7 @@ struct FaultList {
   std::size_t unused = 0;              // left out: faults in logic no output or flop can see
   // Pin fault lists only (build_pin_fault_list), all counted in faults, not pins:
   std::size_t tied = 0;                // stuck at the value a tie-off holds the pin at: untestable
-  std::size_t unmodeled = 0;           // on a pin the gate model leaves out (async set/reset)
+  std::size_t unmodeled = 0;           // on a pin no cell function reads
   std::vector<GateId> clock_pins;      // the flop of each clock pin (two faults each)
 };
 
@@ -44,7 +44,7 @@ struct FaultList {
 //     pin whose value the cell's gates read through one buffer;
 //   - gate's input `pin` for an input pin read by exactly one gate;
 //   - clock_of != kNoGate: the clock pin of that flop (not in the gate model);
-//   - gate == kNoGate otherwise: a pin the model does not use (async set/reset).
+//   - gate == kNoGate otherwise: a pin no function of the cell reads.
 struct CellPin {
   std::string name;  // "U12/A", or the port name
   GateId gate = kNoGate;

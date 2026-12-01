@@ -123,11 +123,11 @@ flowchart TD
   OL -->|Yes| OD{"driven?"}
   OD -->|No| X1["ParseError: output never driven"]
   OD -->|Yes| OA["add_output; record as a port pin;<br/>o = next"] --> OL
-  OL -->|No| W["add warnings: async set/reset assumed inactive,<br/>latches modeled as transparent"]
+  OL -->|No| W["add a warning if latches were<br/>modeled as transparent"]
   W --> F[["Netlist::finalize()"]]
   F --> FL{"finalize<br/>threw?"}
   FL -->|Yes| X2["ParseError: loop or undriven net"]
-  FL -->|No| P["classify port pins that only clock flops<br/>or only reach async pins"]
+  FL -->|No| P["classify port pins that only clock flops<br/>or reach no modelled pin"]
   P --> Z[/"return Elaboration: netlist,<br/>flop_of_instance, cell pins"/]
   Z --> E(["End"])
   X1 & X2 --> EX(["End: error"])
@@ -167,10 +167,13 @@ flowchart TD
   F0 -->|No| X3["ParseError: flop lacks next_state or clocked_on"]
   F0 -->|Yes| F1["name the flop after the net on its Q pin<br/>(output whose function is IQ), else 'inst/IQ'"]
   F1 --> F2[["dn = build(next_state)"]]
-  F2 --> F3["define the flop as Dff(dn)"]
+  F2 --> F2a{"clear or preset<br/>in the ff group?"}
+  F2a -->|Yes| F2b[["build(clear) as 'inst/$clear',<br/>build(preset) as 'inst/$preset'"]]
+  F2b --> F2c["dn = clear ? 0 : preset ? 1 : dn;<br/>set_async"] --> F3
+  F2a -->|No| F3["define the flop as Dff(dn)"]
   F3 --> G{"clocked_on is one pin,<br/>or NOT of one pin?"}
   G -->|No| X4["ParseError: only a single clock pin supported"]
-  G -->|Yes| H["set_clock(that pin's net, falling edge if negated);<br/>count async clear/preset; record flop_of_instance"]
+  G -->|Yes| H["set_clock(that pin's net, falling edge if negated);<br/>record flop_of_instance"]
   H --> O
   D -->|No| O["p = first output pin"]
   O --> OL{"output pin<br/>left?"}
@@ -180,10 +183,20 @@ flowchart TD
   O2 -->|No| X5["ParseError: output pin has no function"]
   O2 -->|Yes| O3[["build(function, the pin's net)"]] --> ON
   ON --> OL
-  OL -->|No| PN["record every cell pin and its fault site<br/>(clock pins and async pins kept apart)"]
+  OL -->|No| PN["record every cell pin and its fault site<br/>(clock pins kept apart)"]
   PN --> E(["End"])
   X1 & X2 & X3 & X4 & X5 --> EX(["End: error"])
 ```
+
+**Asynchronous clear and preset.** A Liberty `ff` group's `clear` and `preset` become
+gates named `<instance>/$clear` and `<instance>/$preset` that are 1 while the control
+is active, and the flop's D input becomes `clear ? 0 : preset ? 1 : D` (clear wins).
+That is what the flop holds after a clock edge with the control on, so the
+cycle-based view stays right as long as the control does not change the state between
+edges. ATPG holds the reset inputs off ([`async_inputs`](netlist.md) finds them), and
+the STIL simulators apply the controls as they act on a tester, between edges too.
+The RN pin is then an ordinary modelled pin with two faults.
+
 
 `build(expr, out)` turns a `LibExpr` tree into gates, recursively:
 

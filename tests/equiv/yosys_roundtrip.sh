@@ -56,7 +56,7 @@ load() {
 equiv() {
   local name=$1 gold=$2 gate=$3 top ys log
   top=$(top_of "$gold")
-  ys=$work/$name.ys log=$work/$name.log
+  ys=$work/check$checks.ys log=$work/check$checks.log  # names without spaces
   {
     load "$gold" "$top"; echo "rename -top gold; design -stash gold"
     load "$gate" "$top" strict; echo "rename -top gate; design -stash gate"
@@ -65,10 +65,10 @@ equiv() {
     echo "equiv_simple -seq 2; equiv_induct -seq 2; equiv_status -assert"
   } >"$ys"
   checks=$((checks + 1))
-  if yosys -q -l "$log" -s "$ys" >/dev/null 2>&1; then
+  if (cd "$work" && yosys -q -l "$(basename "$log")" -s "$(basename "$ys")") >/dev/null 2>"$work/yosys.err"; then
     echo "ok    $name: $(grep -oE 'Found [0-9]+ \$equiv cells' "$log" | tail -1 | grep -oE '[0-9]+') signals proven equal"
   else
-    echo "FAIL  $name:"; grep -E 'ERROR|Unproven|unproven' "$log" | head -8 | sed 's/^/        /'
+    echo "FAIL  $name:"; { grep -E 'ERROR|Unproven|unproven' "$log" 2>/dev/null || tail -3 "$work/yosys.err"; } | head -8 | sed 's/^/        /'
     failed=1
   fi
 }
@@ -85,6 +85,7 @@ run() {
 }
 
 for f in "$@"; do
+  f=$(cd "$(dirname "$f")" && pwd)/$(basename "$f")  # Yosys runs in $work
   n=$(basename "${f%.*}")
   case "$f" in
     *.bench)

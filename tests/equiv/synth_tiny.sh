@@ -14,7 +14,8 @@ top=$1 out=$2
 shift 2
 read="read_verilog -defer $*"
 common="$read; hierarchy -top $top; synth -flatten -top $top; setundef -zero"
-yosys -q -l "$out/$top.synth.log" -p "
+# A script file, not -p: newer Yosys (0.52) splits a -p string at commas.
+cat >"$out/$top.synth.ys" <<EOF
   $common
   dfflegalize -cell \$_DFF_P_ 01 -cell \$_DFF_N_ 01 -cell \$_DFF_PN0_ 01 -cell \$_DFF_PN1_ 01 -cell \$_DFF_PP0_ 01 -cell \$_DFF_PP1_ 01
   opt_clean -purge; write_verilog -noattr -noexpr $out/${top}_gen.v
@@ -22,4 +23,6 @@ yosys -q -l "$out/$top.synth.log" -p "
   $common; dfflegalize -cell \$_DFF_P_ 01 -cell \$_DFF_N_ 01 -cell \$_DFF_PN0_ 01
   dfflibmap -liberty $lib; abc -g NAND,XOR,MUX,AOI3,OAI3; techmap -map $here/tiny_map.v
   opt_clean -purge; write_verilog -noattr -noexpr $out/${top}_lib.v
-" >/dev/null 2>"$out/$top.synth.err" || { grep -m3 ERROR "$out/$top.synth.err" >&2; exit 1; }
+EOF
+yosys -q -l "$out/$top.synth.log" -s "$out/$top.synth.ys" >/dev/null 2>"$out/$top.synth.err" ||
+  { grep -m3 ERROR "$out/$top.synth.err" >&2; exit 1; }

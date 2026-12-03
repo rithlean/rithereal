@@ -149,7 +149,8 @@ flowchart TD
   Y -->|"$_DFF_P_, $_DFF_N_,<br/>rith_dff, rith_dffn"| Y4["Dff on Q from D, clock C, edge from the name;<br/>record flop_of_instance"] --> E
   Y -->|"other $_DFF*, $_SDFF*,<br/>$_DLATCH*"| X1["ParseError: Yosys cell not supported yet"]
   Y -->|in the Liberty library| L[["library_cell()"]] --> E
-  Y -->|unknown| X2["ParseError: unknown cell, pass its Liberty library"]
+  Y -->|"unknown, no connections<br/>(fill, tap from P&R)"| Y5["skip it; one warning with the count"] --> E
+  Y -->|unknown, connected| X2["ParseError: unknown cell, pass its Liberty library"]
   X1 & X2 --> EX(["End: error"])
 ```
 

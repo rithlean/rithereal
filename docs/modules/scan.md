@@ -231,7 +231,7 @@ does not depend on them.
 | Function | File | Contents |
 |---|---|---|
 | `write_scan_report` | text report | scan enable, chain count and lengths, clock and edge per chain, cell swaps, flops left off and why, warnings, chain order |
-| `write_def_scanchains` | DEF 5.8 | a `SCANCHAINS` section: per chain a `PARTITION` (clock and edge), start pin, `FLOATING` cell list with IN and OUT pins, stop pin. Layout tools (OpenROAD, Innovus) can reorder within it. |
+| `write_def_scanchains` | DEF 5.8 | a `SCANCHAINS` section: per chain a `PARTITION` (clock and edge), start pin, cell list with IN and OUT pins, stop pin. The list is `FLOATING` by default (Innovus, ICC2 reorder within it); `DefOrder::Ordered` (`--def-order ordered`) writes one `ORDERED` list, the form OpenROAD's `scan_opt` reorders. See [flows/sky130](../../flows/sky130/README.md). |
 | `write_stil_protocol` | STIL 1.0 | signals, signal groups, scan structures (length, inversion, cells), a 100 ns timing table, `capture`, `capture_<clk>` and `load_unload` procedures, `test_setup` macro |
 | `write_tessent_dofile` | Tessent dofile | `add_clocks`, constrain `test_se` to 0, `add_scan_groups`, `add_scan_chains` |
 | `write_tessent_testproc` | Tessent test procedures | timeplate, `test_setup`, `shift`, `load_unload` with `apply shift <longest>` |

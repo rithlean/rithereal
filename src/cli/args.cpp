@@ -55,6 +55,7 @@ std::map<std::string, bool> Args::ties(const std::string& name) const {
 const std::vector<OptionSpec>& global_options() {
   static const std::vector<OptionSpec> g = {
       {"--lib", "FILE", "Liberty cell library, needed for mapped Verilog", "", true, {}},
+      {"--sdc", "FILE", "SDC constraints: create_clock, and set_case_analysis inputs held like --tie", "", true, {}},
       {"--json", "FILE", "also write a machine-readable report; '-' prints only the JSON", "", false, {}},
       {"--quiet", "", "print only warnings and errors", "", false, {"-q"}},
       {"--help", "", "show this help", "", false, {"-h"}},

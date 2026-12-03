@@ -24,6 +24,7 @@
 #include "rith/io.hpp"
 #include "rith/plugin.hpp"
 #include "rith/sat.hpp"
+#include "rith/sdc.hpp"
 #include "rith/scan.hpp"
 #include "rith/sim.hpp"
 #include "rith/stil.hpp"
@@ -2656,3 +2657,122 @@ TEST(plugin_shared_library_example) {
   CHECK(has(out.str(), "hard > tpi observe-cop 2 points > atpg heuristic hardest-first"));  // compare shows it all
 }
 #endif
+
+// ---- SDC ----
+TEST(sdc_reads_write_sdc_syntax) {
+  std::istringstream in(R"(# comment \
+   continued comment
+set sdc_version 2.1
+set CLK_PERIOD 8.0
+set_units -time ns
+create_clock [get_ports clk]  -period $CLK_PERIOD  -waveform {0 4}
+create_clock -name "vclk" -period 10
+create_clock -name fast -period 2 [get_pins pll/out]
+set_case_analysis 1 [get_ports {rst_n}] ; set_case_analysis zero [get_ports test_mode]
+set_case_analysis 0 [get_ports data[3]]
+set_case_analysis 1 [get_ports "q1 q2"]
+set_logic_one [get_ports tm2]
+set_case_analysis rising [get_ports x]
+set_case_analysis 0 [get_pins u1/A]
+set_input_delay -clock clk 2 [get_ports {a b \
+  c}]
+set_load 0.1 [all_outputs]
+set_false_path -from [get_ports rst_n]
+frobnicate 1 2
+)");
+  const auto sdc = rith::read_sdc(in, "t.sdc");
+  CHECK(sdc.time_unit == "ns");
+  CHECK(sdc.clocks.size() == 3);
+  CHECK(sdc.clocks[0].name == "clk" && sdc.clocks[0].period == 8.0 && sdc.clocks[0].waveform.size() == 2 &&
+        sdc.clocks[0].waveform[1] == 4 && sdc.clocks[0].line == 6 && !sdc.clocks[0].on_pins);
+  CHECK(sdc.clocks[1].name == "vclk" && sdc.clocks[1].sources.empty());
+  CHECK(sdc.clocks[2].on_pins && sdc.clocks[2].sources[0] == "pll/out");
+  CHECK(sdc.cases.size() == 7);  // "rising" is skipped
+  CHECK(sdc.cases[0].object == "rst_n" && sdc.cases[0].value);
+  CHECK(sdc.cases[1].object == "test_mode" && !sdc.cases[1].value && sdc.cases[1].line == 9);
+  CHECK(sdc.cases[2].object == "data[3]");
+  CHECK(sdc.cases[3].object == "q1" && sdc.cases[4].object == "q2");
+  CHECK(sdc.cases[5].object == "tm2" && sdc.cases[5].value);
+  CHECK(sdc.cases[6].object == "u1/A" && sdc.cases[6].pin);
+  CHECK(sdc.timing_only.at("set_input_delay") == 1 && sdc.timing_only.at("set_load") == 1 &&
+        sdc.timing_only.at("set_false_path") == 1);
+  CHECK(sdc.unknown.at("frobnicate") == 1);
+  bool warned_rise = false, warned_unknown = false;
+  for (const auto& w : sdc.warnings) {
+    warned_rise = warned_rise || has(w, "t.sdc:13: set_case_analysis rising");
+    warned_unknown = warned_unknown || has(w, "rith does not know: frobnicate");
+  }
+  CHECK(warned_rise && warned_unknown);
+}
+
+TEST(sdc_syntax_errors_name_the_line) {
+  std::istringstream a("create_clock -period 10 [get_ports clk]\nset_case_analysis 1 [get_ports {rst_n]\n");
+  CHECK_THROWS(rith::read_sdc(a, "bad.sdc"), "bad.sdc:2:");
+  std::istringstream b("set_case_analysis 1 [get_ports rst_n\n");
+  CHECK_THROWS(rith::read_sdc(b, "bad.sdc"), "missing ']'");
+  std::istringstream c("create_clock -period $P [get_ports clk]\n");
+  CHECK_THROWS(rith::read_sdc(c, "bad.sdc"), "no variable 'P'");
+  std::istringstream d("create_clock -period ten [get_ports clk]\n");
+  CHECK_THROWS(rith::read_sdc(d, "bad.sdc"), "expects a number");
+}
+
+TEST(sdc_binds_to_netlist_inputs) {
+  CHECK(rith::sdc_match("data", "data[3]") && rith::sdc_match("d*", "data[3]") && rith::sdc_match("data[3]", "data[3]"));
+  CHECK(!rith::sdc_match("data[2]", "data[3]") && !rith::sdc_match("dat", "data[3]") && rith::sdc_match("r?t_n", "rst_n"));
+  const auto lib = tiny_lib();
+  const auto el = rith::elaborate(rith::read_verilog_design_file(kData + "/dc_style.v"), &lib);
+  const auto sdc = rith::read_sdc_file(kData + "/dc_style.sdc");
+  const auto b = rith::bind_sdc(sdc, el.netlist);
+  CHECK(b.hold.size() == 2 && b.hold.at("rst_n") && !b.hold.at("se"));
+  CHECK(b.clocks.size() == 1 && b.clocks.at("clk") == "clk");
+  CHECK(b.warnings.empty());
+  CHECK(rith::check_sdc_clocks(b, el.netlist).empty());
+
+  std::istringstream in("create_clock -name C -period 5 [get_ports a]\nset_case_analysis 0 [get_ports clk]\n"
+                        "set_case_analysis 1 [get_ports nope]\nset_case_analysis 0 [get_ports en]\nset_case_analysis 1 [get_ports en]\n");
+  const auto b2 = rith::bind_sdc(rith::read_sdc(in, "x.sdc"), el.netlist);
+  CHECK(b2.hold.size() == 1 && b2.hold.at("en"));  // the later value wins; the clock is not held
+  std::string all;
+  for (const auto& w : b2.warnings) all += w + "\n";
+  CHECK(has(all, "x.sdc:2: set_case_analysis on 'clk' is not used: it is a clock"));
+  CHECK(has(all, "x.sdc:3: set_case_analysis: counter_dc has no input 'nope'"));
+  CHECK(has(all, "x.sdc:5: set_case_analysis 1 on 'en' replaces the 0 set at x.sdc:4"));
+  const auto cw = rith::check_sdc_clocks(b2, el.netlist);
+  CHECK(cw.size() == 2 && has(cw[0], "clocked by 'clk', which no create_clock") && has(cw[1], "SDC clock C ('a') clocks no flop"));
+}
+
+TEST(cli_sdc_holds_inputs_like_tie) {
+  const std::string lib = kData + "/tiny.lib", v = kData + "/dc_style.v", sdc = kData + "/dc_style.sdc";
+  const auto dir = fresh_dir("sdc");
+  const std::string scanned = (dir / "scan.v").string();
+  CHECK(cli({"scan", v, "--lib", lib, "-o", scanned, "-q"}).code == 0);
+  const auto t = cli({"atpg", scanned, "--lib", lib, "--tie", "rst_n=1", "--tie", "se=0", "--stil", (dir / "t.stil").string()});
+  const auto s = cli({"atpg", scanned, "--lib", lib, "--sdc", sdc, "--stil", (dir / "s.stil").string()});
+  CHECK(t.code == 0 && s.code == 0);
+  CHECK(has(s.out, "sdc           " + sdc + ": 2 clock(s) on 1 input(s) (1 virtual), 2 input(s) held by set_case_analysis"));
+  CHECK(has(s.err, "rith does not know: set_dft_signal"));
+  // Same patterns as the --tie run.
+  CHECK(slurp(dir / "t.stil") == slurp(dir / "s.stil"));
+  // A --tie wins over the SDC, with a warning.
+  const auto o = cli({"atpg", v, "--lib", lib, "--sdc", sdc, "--tie", "rst_n=0"});
+  CHECK(o.code == 0 && has(o.err, "--tie rst_n=0 replaces the SDC's set_case_analysis 1"));
+  // The report has the SDC.
+  const auto j = cli({"atpg", v, "--lib", lib, "--sdc", sdc, "--json", "-"});
+  const auto rep = rith::cli::Json::parse(j.out);
+  const auto* js = rep.find("result")->find("sdc");
+  CHECK(js && js->find("held")->find("rst_n")->as_int() == 1 && js->find("clocks")->size() == 2);
+  // Before the command, in a script, and for the loaded design.
+  const auto pre = cli({"--sdc", sdc, "atpg", v, "--lib", lib});
+  CHECK(pre.code == 0 && has(pre.out, "2 input(s) held"));
+  const auto script = dir / "flow.tcl";
+  std::ofstream(script) << "read_sdc " << sdc << "\nload " << v << " --lib " << lib << "\natpg\n";
+  const auto sc = cli({"-f", script.string()});
+  CHECK(sc.code == 0 && has(sc.out, "2 input(s) held"));
+  // A bad file fails before anything runs.
+  CHECK(cli({"atpg", v, "--lib", lib, "--sdc", kData + "/no_such.sdc"}).code == 1);
+  // Scan insertion checks the clocks.
+  std::ofstream(dir / "c.sdc") << "create_clock -name C1 -period 10 [get_ports clk1]\n";
+  const auto sc2 = cli({"scan", kData + "/scan_domains.v", "--lib", lib, "--sdc", (dir / "c.sdc").string(), "-o",
+                        (dir / "d.v").string()});
+  CHECK(sc2.code == 0 && has(sc2.err, "clocked by 'clk2', which no create_clock"));
+}

@@ -176,7 +176,7 @@ void step_atpg(Session& s, FlowState& st) {
   cfg.learning = !a.has("--plain");
   cfg.sat_conflicts = a.count("--sat-conflicts", cfg.sat_conflicts);
   if (a.has("--no-sat")) cfg.sat_conflicts = 0;
-  cfg.hold = a.ties();
+  cfg.hold = held_inputs(s, a, l.nl);
   req.show_aborted = a.count("--show-aborted", 0);
   req.show_chain_left = a.has("--show-chain-left");
   req.pin_faults = pin_faults_option(a);

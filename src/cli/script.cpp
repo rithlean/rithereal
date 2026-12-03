@@ -309,12 +309,15 @@ int Session::run_script_text(const std::string& text, const std::string& filenam
         if (w.size() == 1) {
           out() << main_help() << "\nscript and shell commands:\n"
                 << "  set NAME VALUE, puts TEXT, source FILE, foreach VAR LIST BODY, cd DIR,\n"
-                << "  read_liberty FILE ..., help ?COMMAND?, exit ?CODE?\n";
+                << "  read_liberty FILE ..., read_sdc FILE ..., help ?COMMAND?, exit ?CODE?\n";
         } else if (const auto* c = find_command(w[1])) {
           out() << command_help(*c);
         } else {
           throw ScriptError("no command '" + w[1] + "'");
         }
+      } else if (cmd == "read_sdc") {
+        if (w.size() < 2) throw ScriptError("usage: read_sdc FILE ?FILE ...?");
+        for (std::size_t k = 1; k < w.size(); ++k) add_session_sdc(w[k]);
       } else if (cmd == "read_liberty") {
         if (w.size() < 2) throw ScriptError("usage: read_liberty FILE ?FILE ...?");
         for (std::size_t k = 1; k < w.size(); ++k) add_session_library(w[k]);
@@ -324,7 +327,7 @@ int Session::run_script_text(const std::string& text, const std::string& filenam
         if (code && filename != "shell")
           err_ << "error: " << where << ": '" << cmd << "' failed (exit code " << code << ")\n";
       } else {
-        std::vector<std::string> all = {"set", "puts", "source", "foreach", "cd", "exit", "read_liberty", "help"};
+        std::vector<std::string> all = {"set", "puts", "source", "foreach", "cd", "exit", "read_liberty", "read_sdc", "help"};
         for (const auto& c : commands()) all.push_back(c.name);
         const auto near = suggest(cmd, all);
         throw ScriptError("unknown command '" + cmd + "'" + (near.empty() ? "" : " (did you mean " + near + "?)"));

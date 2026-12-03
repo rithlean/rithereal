@@ -97,6 +97,68 @@ TraceResult find_chains(const Netlist& nl, const ChainSearch& cs, TraceConfig& c
   return r;
 }
 
+namespace {
+std::string count_list(const std::map<std::string, std::size_t>& m) {
+  std::size_t n = 0;
+  for (const auto& [c, k] : m) n += k;
+  return std::to_string(n);
+}
+}  // namespace
+
+std::map<std::string, bool> held_inputs(Session& s, const Args& a, const Netlist& nl) {
+  std::map<std::string, bool> hold;
+  if (const Sdc* sdc = s.sdc()) {
+    const SdcBinding b = bind_sdc(*sdc, nl);
+    hold = b.hold;
+    if (s.first_time("sdc summary")) {
+      std::string files;
+      for (const auto& f : sdc->files) files += (files.empty() ? "" : ", ") + f;
+      std::size_t virt = 0;
+      for (const auto& c : sdc->clocks) virt += c.sources.empty();
+      s.print("sdc           %s: %zu clock(s) on %zu input(s)%s, %zu input(s) held by set_case_analysis, "
+              "%s timing-only command(s) skipped\n",
+              files.c_str(), sdc->clocks.size(), b.clocks.size(),
+              virt ? (" (" + std::to_string(virt) + " virtual)").c_str() : "", b.hold.size(),
+              count_list(sdc->timing_only).c_str());
+      for (const auto& w : sdc->warnings) s.warn(w);
+      for (const auto& w : b.warnings) s.warn(w);
+      Json& j = s.result()["sdc"];
+      Json& jf = j["files"] = Json::array();
+      for (const auto& f : sdc->files) jf.push_back(f);
+      Json& jc = j["clocks"] = Json::array();
+      for (const auto& c : sdc->clocks) {
+        Json x;
+        x["name"] = c.name;
+        Json& src = x["sources"] = Json::array();
+        for (const auto& p : c.sources) src.push_back(p);
+        x["period"] = c.period;
+        Json& wf = x["waveform"] = Json::array();
+        for (const double e : c.waveform) wf.push_back(e);
+        jc.push_back(std::move(x));
+      }
+      Json& jh = j["held"] = Json::object();
+      for (const auto& [n, v] : b.hold) jh[n] = v ? 1 : 0;
+      Json& jt = j["timing_only_skipped"] = Json::object();
+      for (const auto& [c, k] : sdc->timing_only) jt[c] = k;
+      Json& ju = j["unknown_skipped"] = Json::object();
+      for (const auto& [c, k] : sdc->unknown) ju[c] = k;
+    }
+  }
+  for (const auto& [n, v] : a.ties()) {
+    if (const auto it = hold.find(n); it != hold.end() && it->second != v && s.first_time("tie over sdc " + n))
+      s.warn("--tie " + n + "=" + (v ? "1" : "0") + " replaces the SDC's set_case_analysis " + (it->second ? "1" : "0"));
+    hold[n] = v;
+  }
+  return hold;
+}
+
+void check_clocks(Session& s, const Netlist& nl) {
+  const Sdc* sdc = s.sdc();
+  if (!sdc || sdc->clocks.empty()) return;
+  for (const auto& w : check_sdc_clocks(bind_sdc(*sdc, nl), nl))
+    if (s.first_time("clock check: " + w)) s.warn(w);
+}
+
 std::vector<OptionSpec> chain_search_options() {
   return {
       {"--se", "PORT", "scan enable input", "SE, test_se, scan_en, ... whichever exists", false, {}},
@@ -226,7 +288,9 @@ int cmd_chains(Session& s, const Args& a) {
   const Loaded l = load_with_cells(s, a.pos[0]);
   const Netlist& nl = l.nl;
   TraceConfig cfg;
-  const auto r = find_chains(nl, chain_search(a), cfg);
+  ChainSearch cs = chain_search(a);
+  cs.tie = held_inputs(s, a, nl);
+  const auto r = find_chains(nl, cs, cfg);
   std::size_t on = 0, longest = 0;
   for (const auto& c : r.chains) on += c.cells.size(), longest = std::max(longest, c.cells.size());
   s.print("design        %s (%zu flops)\n", nl.name.c_str(), nl.flops().size());
@@ -375,6 +439,10 @@ ScanRun scan_design(Session& s, Design& d, const ScanConfig& cfg, bool verify, c
   std::size_t longest = 0;
   for (const auto& c : r.chains) longest = std::max(longest, c.cells.size());
   s.print("design        %s\n", d.name.c_str());
+  if (s.sdc()) {
+    held_inputs(s, Args(), before.netlist);  // the summary and its warnings
+    check_clocks(s, before.netlist);
+  }
   s.print("scan flops    %zu (%zu replaced, %zu already scan cells), %zu left off\n", r.scanned(), r.replaced,
           r.restitched, r.excluded.size());
   s.print("chains        %zu, longest %zu\n", r.chains.size(), longest);
@@ -645,8 +713,12 @@ AtpgRun atpg_run(Session& s, const Loaded& loaded, const AtpgRequest& req, Json&
     if (tr.chains.empty())
       throw std::runtime_error(std::string(req.stil_file.empty() && !req.testbench_file.empty() ? "--testbench" : "--stil") +
                                ": no scan chains found from scan enable " + tc.se_port);
+    if (const auto it = cfg.hold.find(tc.se_port); it != cfg.hold.end() && it->second == tc.se_active_high)
+      s.warn("scan enable " + tc.se_port + " is held at " + (it->second ? "1" : "0") +
+             " (--tie or SDC set_case_analysis); ATPG drives it, off in capture and on in shift");
     cfg.hold[tc.se_port] = !tc.se_active_high;
   }
+  check_clocks(s, nl);
   // Asynchronous resets: held off in capture (unless --tie says otherwise); the
   // STIL reset test turns them on.
   std::vector<GateId> untraced;
@@ -923,6 +995,7 @@ int cmd_atpg(Session& s, const Args& a) {
   req.stil_file = a.text("--stil");
   req.testbench_file = a.text("--testbench");
   req.chains = chain_search(a);
+  req.cfg.hold = req.chains.tie = held_inputs(s, a, nl);
   req.show_aborted = a.count("--show-aborted", 0);
   req.show_chain_left = a.has("--show-chain-left");
   req.pin_faults = pin_faults_option(a);

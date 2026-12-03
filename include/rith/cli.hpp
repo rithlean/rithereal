@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -24,6 +25,7 @@
 #include "rith/liberty.hpp"
 #include "rith/netlist.hpp"
 #include "rith/scan.hpp"
+#include "rith/sdc.hpp"
 
 namespace rith::cli {
 
@@ -173,6 +175,14 @@ class Session {
   const Library* library() const { return lib_.cells.empty() ? nullptr : &lib_; }
   void add_session_library(const std::string& path);
 
+  // Constraints: SDC files read by the script (`read_sdc`, `load --sdc`) plus
+  // the current command's --sdc files. Null when there are none.
+  const Sdc* sdc() const { return sdc_.empty() ? nullptr : &sdc_; }
+  void add_session_sdc(const std::string& path);
+  // True the first time `key` is seen in the current command (for notes and
+  // warnings that several steps would otherwise repeat).
+  bool first_time(const std::string& key) { return once_.insert(key).second; }
+
   // The current command's report; commands put their results in result().
   Json& result() { return report_["result"]; }
 
@@ -200,6 +210,7 @@ class Session {
 
  private:
   const Library& load_library(const std::string& path);
+  const Sdc& load_sdc(const std::string& path);
   std::ostream& out_;
   std::ostream& err_;
   std::unique_ptr<std::ostream> null_;
@@ -207,6 +218,10 @@ class Session {
   std::vector<std::string> session_libs_;
   std::map<std::string, Library> lib_cache_;
   Library lib_;
+  std::vector<std::string> session_sdcs_;
+  std::map<std::string, Sdc> sdc_cache_;
+  Sdc sdc_;
+  std::set<std::string> once_;
   Json report_;
   int script_depth_ = 0;
 };

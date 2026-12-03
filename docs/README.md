@@ -20,6 +20,7 @@ Start with the architecture page, then open the module you want to read about.
 | [Scan insertion](modules/scan.md) | Turning flops into scan flops and chaining them, plus the DEF/STIL/Tessent files | `include/rith/scan.hpp`, `src/scan.cpp`, `src/scan_out.cpp` |
 | [Tracing existing scan chains](modules/chains.md) | Finding the chains already in a DC or Genus netlist | `include/rith/chains.hpp`, `src/chains.cpp` |
 | [STIL test patterns](modules/stil.md) | Writing ATPG patterns as shift and capture cycles a tester can run | `include/rith/stil.hpp`, `src/stil.cpp` |
+| [SDC input](modules/sdc.md) | Clocks and held inputs from a synthesis flow's constraints | `include/rith/sdc.hpp`, `src/sdc.cpp` |
 | [Test point insertion](modules/tpi.md) | Choosing and adding test points | `include/rith/tpi.hpp`, `src/tpi.cpp` |
 | [Test generation (ATPG)](modules/atpg.md) | PODEM and SAT test generation, redundancy proofs, compaction | `include/rith/atpg.hpp`, `src/atpg.cpp`, `include/rith/sat.hpp`, `src/sat.cpp` |
 | [Plugins](modules/plugins.md) | Adding a TPI method, ATPG heuristic, fault list or command from a shared library, without touching rith | `include/rith/plugin.hpp`, `src/cli/plugin.cpp`, `plugins/example/` |

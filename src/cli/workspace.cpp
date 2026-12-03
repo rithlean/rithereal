@@ -37,6 +37,7 @@ std::string state_line(const FlowState& st) {
 int cmd_load(Session& s, const Args& a) {
   // Libraries given here stay for the rest of the session.
   for (const auto& p : a.all("--lib")) s.add_session_library(p);
+  for (const auto& p : a.all("--sdc")) s.add_session_sdc(p);
   auto st = std::make_unique<FlowState>();
   st->input = a.pos[0];
   st->base = std::filesystem::path(st->input).stem().string();

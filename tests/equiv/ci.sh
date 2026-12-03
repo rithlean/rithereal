@@ -16,7 +16,7 @@ fetch() { curl -fsSL --retry 4 -o "$2" "$1"; }
 
 # .bench circuits: ISCAS'85 and ISCAS'89 from ispras/hdl-benchmarks.
 iscas85="c17 c432 c499 c880 c1355 c1908 c2670 c3540 c5315 c6288 c7552"
-iscas89="s27 s208 s298 s344 s349 s382 s386 s420 s444 s510 s526 s641 s713 s820 s832 s838 s953 s1196 s1238 s1423 s1488 s1494 s5378 s9234 s13207 s15850"
+iscas89="s27 s298 s344 s349 s382 s386 s420.1 s444 s510 s526 s641 s713 s820 s832 s838.1 s953 s1196 s1238 s1423 s1488 s1494 s5378 s9234 s13207 s15850"
 mkdir -p "$work/bench"
 for c in $iscas85; do [ -f "$work/bench/$c.bench" ] || fetch "$raw/iscas85/bench/$c.bench" "$work/bench/$c.bench"; done
 for c in $iscas89; do [ -f "$work/bench/$c.bench" ] || fetch "$raw/iscas89/bench/$c.bench" "$work/bench/$c.bench"; done

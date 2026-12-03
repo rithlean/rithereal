@@ -92,7 +92,7 @@ void write_scan_report(std::ostream& out, const Design& d, const ScanResult& r) 
   }
 }
 
-void write_def_scanchains(std::ostream& out, const Design& d, const ScanResult& r) {
+void write_def_scanchains(std::ostream& out, const Design& d, const ScanResult& r, DefOrder order) {
   out << "VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\n";
   out << "DESIGN " << def_name(d.name) << " ;\n\n";
   out << "SCANCHAINS " << r.chains.size() << " ;\n";
@@ -100,7 +100,7 @@ void write_def_scanchains(std::ostream& out, const Design& d, const ScanResult& 
     out << "  - " << c.name << "\n";
     out << "    + PARTITION " << c.clock << (c.falling_edge ? "_falling" : "_rising") << "\n";
     out << "    + START PIN " << def_name(c.si_port) << "\n";
-    out << "    + FLOATING\n";
+    out << (order == DefOrder::Ordered ? "    + ORDERED\n" : "    + FLOATING\n");
     for (const auto& cell : c.cells)
       out << "      " << def_name(cell.name) << " ( IN " << cell.si_pin << " ) ( OUT " << cell.out_pin << " )\n";
     out << "    + STOP PIN " << def_name(c.so_port) << " ;\n";

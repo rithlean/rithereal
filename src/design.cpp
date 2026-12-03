@@ -202,7 +202,7 @@ class Lexer {
 // Parser: tokens -> Design. No cell knowledge here; elaborate() checks cells.
 // ---------------------------------------------------------------------------
 const std::set<std::string> kPrimitiveNames = {"and", "nand", "or", "nor", "xor", "xnor", "not", "buf"};
-const std::set<std::string> kHelperModules = {"rith_dff", "rith_dffn", "rith_mux2"};
+const std::set<std::string> kHelperModules = {"rith_dff", "rith_dffn", "rith_dffrs", "rith_dffnrs", "rith_mux2"};
 
 class Parser {
  public:
@@ -343,66 +343,148 @@ class Parser {
     next();
   }
 
-  // Value of a 1-bit constant such as 0, 1'b1 or 1'h0.
-  NetId constant(const std::string& text) {
+  // Bits of a constant such as 0, 1'b1, 3'h0 or 8'b1010_0000, msb first.
+  // An unsized constant ("0", "'b1") is one bit wide here; assign_stmt
+  // zero-extends a lone constant to the width of its target.
+  std::vector<NetId> constant(const std::string& text) {
     const auto q = text.find('\'');
-    std::size_t digits_at = 0;
-    if (q != std::string::npos) {
-      digits_at = q + 2;
-      if (q + 1 < text.size() && (text[q + 1] == 's' || text[q + 1] == 'S')) ++digits_at;
+    if (q == std::string::npos) {  // plain decimal
+      const unsigned long long v = std::stoull(text);
+      if (v > 1) fail("unsized constant '" + text + "' wider than one bit is not supported");
+      return {v ? kConst1Net : kConst0Net};
     }
-    const long width = (q == std::string::npos || q == 0) ? 1 : std::stol(text.substr(0, q));
-    if (width != 1) fail("multi-bit constant '" + text + "' is not supported here");
-    bool one = false;
-    for (std::size_t k = digits_at; k < text.size(); ++k) {
-      const char c = text[k];
+    std::size_t at = q + 1;
+    if (at < text.size() && (text[at] == 's' || text[at] == 'S')) ++at;
+    if (at >= text.size()) fail("malformed constant '" + text + "'");
+    const char base = static_cast<char>(std::tolower(static_cast<unsigned char>(text[at++])));
+    std::string digits;
+    for (std::size_t k = at; k < text.size(); ++k)
+      if (text[k] != '_') digits += text[k];
+    if (digits.empty()) fail("malformed constant '" + text + "'");
+    for (char c : digits)
       if (c == 'x' || c == 'X' || c == 'z' || c == 'Z' || c == '?')
         fail("x/z constant '" + text + "' is not supported");
-      if (c != '0' && c != '_') one = true;
+    std::vector<bool> lsb_first;
+    if (base == 'b' || base == 'o' || base == 'h') {
+      const int per = base == 'b' ? 1 : base == 'o' ? 3 : 4;
+      for (auto it = digits.rbegin(); it != digits.rend(); ++it) {
+        const int v = std::stoi(std::string(1, *it), nullptr, per == 1 ? 2 : per == 3 ? 8 : 16);
+        for (int b = 0; b < per; ++b) lsb_first.push_back((v >> b) & 1);
+      }
+    } else if (base == 'd') {
+      unsigned long long v = std::stoull(digits);
+      do { lsb_first.push_back(v & 1); v >>= 1; } while (v);
+    } else {
+      fail("malformed constant '" + text + "'");
     }
-    return one ? kConst1Net : kConst0Net;
+    const std::size_t width = q == 0 ? lsb_first.size() : std::stoul(text.substr(0, q));
+    if (width == 0) fail("zero-width constant '" + text + "'");
+    lsb_first.resize(width, false);  // zero-extend or truncate to the stated width
+    std::vector<NetId> r;
+    for (std::size_t k = width; k-- > 0;) r.push_back(lsb_first[k] ? kConst1Net : kConst0Net);
+    return r;
   }
 
-  std::string net_name() {
+  // A net, bus bit, part-select or whole bus: its bits, msb first, as named in
+  // the design ("data[3]").
+  std::vector<std::string> net_names() {
     const std::string base = ident("a net name");
+    auto bus = d_.buses.find(base);
     if (is_sym("[")) {
       next();
-      const long idx = number();
-      if (is_sym(":")) fail("part-selects like '" + base + "[a:b]' are not supported");
+      const long a = number();
+      long b = a;
+      if (is_sym(":")) {
+        next();
+        b = number();
+      }
       expect_sym("]");
-      return base + "[" + std::to_string(idx) + "]";
+      if (a == b) return {base + "[" + std::to_string(a) + "]"};
+      if (bus == d_.buses.end()) fail("part-select of '" + base + "', which is not declared as a bus");
+      std::vector<std::string> r;
+      for (long i : BitRange{a, b}.indices()) r.push_back(base + "[" + std::to_string(i) + "]");
+      return r;
     }
-    auto it = d_.buses.find(base);
-    if (it != d_.buses.end()) {
-      if (it->second.msb != it->second.lsb)
-        fail("whole-bus connection of '" + base + "' is not supported; connect bits individually");
-      return base + "[" + std::to_string(it->second.msb) + "]";
+    if (bus != d_.buses.end()) {
+      std::vector<std::string> r;
+      for (long i : bus->second.indices()) r.push_back(base + "[" + std::to_string(i) + "]");
+      return r;
     }
-    return base;
+    return {base};
+  }
+
+  // A one-bit net name (an instance output, a primitive's output).
+  std::string net_name() {
+    const auto n = net_names();
+    if (n.size() != 1) fail(std::to_string(n.size()) + "-bit connection where one bit is expected");
+    return n[0];
+  }
+
+  // Bits of an expression: a net, bit, part-select, whole bus, constant, or a
+  // concatenation {a, b[3:0], 2'b01} with replications {4{x}}; msb first.
+  std::vector<NetId> bits() {
+    if (is_sym("{")) {
+      next();
+      std::vector<NetId> r;
+      if (peek().kind == Tok::Number && peek(1).kind == Tok::Sym && peek(1).text == "{") {  // {N{...}}
+        const long n = number();
+        const auto inner = bits();
+        for (long k = 0; k < n; ++k) r.insert(r.end(), inner.begin(), inner.end());
+        expect_sym("}");
+        return r;
+      }
+      while (true) {
+        const auto part = bits();
+        r.insert(r.end(), part.begin(), part.end());
+        if (!is_sym(",")) break;
+        next();
+      }
+      expect_sym("}");
+      return r;
+    }
+    if (peek().kind == Tok::Number) return constant(next().text);
+    std::vector<NetId> r;
+    for (const auto& n : net_names()) r.push_back(d_.net(n));
+    return r;
   }
 
   NetId net_ref() {
-    if (is_sym("{")) fail("concatenations are not supported yet");
-    if (peek().kind == Tok::Number) return constant(next().text);
-    return d_.net(net_name());
+    const auto b = bits();
+    if (b.size() != 1)
+      fail(std::to_string(b.size()) + "-bit connection where one bit is expected; connect bits individually");
+    return b[0];
   }
 
+  // assign lhs = rhs | ~rhs, bit by bit; lhs and rhs may be buses,
+  // part-selects or concatenations of the same width.
   void assign_stmt(int line) {
     while (true) {
-      Assign a;
-      a.line = line;
-      a.lhs = d_.net(net_name());
+      const auto lhs = bits();
+      for (NetId n : lhs)
+        if (is_constant(n)) fail("constant on the left of an assign");
       expect_sym("=");
+      bool invert = false;
       if (is_sym("~")) {
         next();
-        a.invert = true;
+        invert = true;
       }
-      a.rhs = net_ref();
-      d_.add_assign(a);
+      const bool lone_constant = peek().kind == Tok::Number;
+      auto rhs = bits();
+      if (lone_constant && rhs.size() < lhs.size()) rhs.insert(rhs.begin(), lhs.size() - rhs.size(), kConst0Net);
+      if (rhs.size() != lhs.size())
+        fail("assign of " + std::to_string(rhs.size()) + " bits to " + std::to_string(lhs.size()) + " bits");
+      for (std::size_t k = 0; k < lhs.size(); ++k) {
+        Assign a;
+        a.line = line;
+        a.lhs = lhs[k];
+        a.rhs = rhs[k];
+        a.invert = invert;
+        d_.add_assign(a);
+      }
       if (!is_sym(",")) break;
       next();
     }
-    if (!is_sym(";")) fail("only 'assign net = net | ~net | constant;' is supported");
+    if (!is_sym(";")) fail("only 'assign lhs = rhs | ~rhs;' with nets, buses, constants and {concatenations} is supported");
     next();
   }
 
@@ -628,14 +710,80 @@ class Elaborator {
       drive(q, GateType::Dff, {in("D")});
       nl_.set_clock(q, in("C"), type == "$_DFF_N_" || type == "rith_dffn");
       flop_of_[idx] = q;
+    } else if (type == "rith_dffrs" || type == "rith_dffnrs") {
+      // rith's own flop with asynchronous clear R and preset S, both active high.
+      async_flop(inst, idx, type == "rith_dffnrs", "R", true, "S", true);
+    } else if (type.size() == 10 && type.rfind("$_DFF_", 0) == 0 && type[9] == '_' &&
+               (type[6] == 'P' || type[6] == 'N') && (type[7] == 'P' || type[7] == 'N') &&
+               (type[8] == '0' || type[8] == '1')) {
+      // $_DFF_[PN][PN][01]_: clock edge, reset polarity, value the reset loads.
+      const bool to_one = type[8] == '1';
+      async_flop(inst, idx, type[6] == 'N', to_one ? "" : "R", type[7] == 'P', to_one ? "R" : "", type[7] == 'P');
+    } else if (type.size() == 12 && type.rfind("$_DFFSR_", 0) == 0 && type[11] == '_') {
+      // $_DFFSR_[PN][PN][PN]_: clock edge, set polarity, reset polarity; reset wins.
+      async_flop(inst, idx, type[8] == 'N', "R", type[10] == 'P', "S", type[9] == 'P');
     } else if (type.rfind("$_DFF", 0) == 0 || type.rfind("$_SDFF", 0) == 0 || type.rfind("$_DLATCH", 0) == 0) {
-      fail("Yosys cell '" + type + "' (negative edge, reset, enable or latch) is not supported yet");
+      fail("Yosys cell '" + type + "' (enable, synchronous reset or latch) is not supported yet");
     } else if (const LibCell* lc = lib_ ? lib_->find(type) : nullptr) {
       library_cell(*lc, inst, idx);
     } else {
       fail("unknown cell '" + type + "' (instance '" + inst.name + "')" +
            (lib_ ? std::string(" is not in the Liberty library") : std::string("; pass its Liberty library")));
     }
+  }
+
+  // A generic flop with an asynchronous clear and/or preset pin (empty name:
+  // none). As for Liberty flops, D becomes clear ? 0 : preset ? 1 : D and the
+  // flop remembers which gates are its asynchronous controls.
+  void async_flop(const Instance& inst, std::size_t idx, bool falling, const char* clear_pin, bool clear_high,
+                  const char* preset_pin, bool preset_high) {
+    auto in = [&](const char* pin) -> GateId {
+      const NetId n = inst.net_on(pin);
+      if (n == kNoNet) fail("instance '" + inst.name + "' of '" + inst.type + "' has no connection on input " + pin);
+      return g(n);
+    };
+    GateId q;
+    {
+      const NetId n = inst.net_on("Q");
+      q = n == kNoNet ? nl_.get_or_declare(inst.name + "/Q") : g(n);
+    }
+    const std::string base = nl_.gate(q).name;
+    // A new gate "<flop>/$what", with a suffix if the netlist already uses the
+    // name (a netlist that rith wrote has these names already).
+    auto fresh_gate = [&](const std::string& what) {
+      std::string n = base + "/$" + what;
+      for (int k = 1; nl_.find(n) != kNoGate || d_.find_net(n) != kNoNet; ++k)
+        n = base + "/$" + what + std::to_string(k);
+      return nl_.get_or_declare(n);
+    };
+    auto active = [&](const char* pin, bool high, const char* what) -> GateId {
+      if (!*pin) return kNoGate;
+      const NetId n = inst.net_on(pin);
+      if (n == kNoNet || (is_constant(n) && (n == kConst1Net) != high)) return kNoGate;  // tied off
+      if (high) return in(pin);
+      const GateId a = fresh_gate(what);
+      drive(a, GateType::Not, {in(pin)});
+      return a;
+    };
+    const GateId clr = active(clear_pin, clear_high, "clear");
+    const GateId pre = active(preset_pin, preset_high, "preset");
+    GateId dn = in("D");
+    if (pre != kNoGate) {
+      const GateId x = fresh_gate("set_d");
+      drive(x, GateType::Or, {dn, pre});
+      dn = x;
+    }
+    if (clr != kNoGate) {
+      const GateId nc = fresh_gate("clear_n");
+      drive(nc, GateType::Not, {clr});
+      const GateId x = fresh_gate("clear_d");
+      drive(x, GateType::And, {dn, nc});
+      dn = x;
+    }
+    drive(q, GateType::Dff, {dn});
+    if (clr != kNoGate || pre != kNoGate) nl_.set_async(q, clr, pre);
+    nl_.set_clock(q, in("C"), falling);
+    flop_of_[idx] = q;
   }
 
   // Expands a Liberty cell instance into primitive gates.
@@ -941,6 +1089,8 @@ void write_verilog_design(std::ostream& out, const Design& d) {
     out << "\nmodule rith_dff (input C, input D, output reg Q);\n  always @(posedge C) Q <= D;\nendmodule\n";
   if (helpers.count("rith_dffn"))
     out << "\nmodule rith_dffn (input C, input D, output reg Q);\n  always @(negedge C) Q <= D;\nendmodule\n";
+  if (helpers.count("rith_dffrs")) out << "\n" << kRithDffrs;
+  if (helpers.count("rith_dffnrs")) out << "\n" << kRithDffnrs;
   if (helpers.count("rith_mux2"))
     out << "\nmodule rith_mux2 (input S, input A, input B, output Y);\n  assign Y = S ? B : A;\nendmodule\n";
 }

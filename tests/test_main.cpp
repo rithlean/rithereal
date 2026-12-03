@@ -154,6 +154,79 @@ TEST(verilog_writer_is_idempotent) {
   }
 }
 
+TEST(verilog_bench_verilog_keeps_one_clock) {
+  // A converted .bench gets a rith_clk port; written back to .bench it must not
+  // come back as a data input (it once did, and a second Verilog write failed).
+  const auto v = verilog_str(to_verilog(load("s27.bench")));
+  const auto b = to_bench(v);
+  CHECK(b.find("INPUT(rith_clk)") == std::string::npos);
+  const auto again = verilog_str(to_verilog(bench_str(b)));
+  CHECK(again.inputs().size() == v.inputs().size());
+  CHECK(rith::compare_by_simulation(v, again).equivalent);
+}
+
+TEST(output_that_is_also_an_input) {
+  // c2670 style: INPUT(143) and OUTPUT(143). Verilog gets an output port 143_out.
+  const auto a = bench_str("INPUT(143)\nINPUT(b)\nOUTPUT(143)\nOUTPUT(y)\ny = AND(143, b)\n");
+  const auto text = to_verilog(a);
+  CHECK(text.find("output \\143_out ;") != std::string::npos);
+  const auto v = verilog_str(text);
+  CHECK(v.outputs().size() == 2);
+  const auto back = bench_str(to_bench(v));  // renamed output: a BUFF in .bench
+  CHECK(back.outputs().size() == 2);
+}
+
+TEST(verilog_bus_assigns) {
+  // What Yosys writes: part-selects, concatenations, multi-bit constants.
+  const auto nl = verilog_str(
+      "module m(a, b, y, z);\n input [3:0] a; input b; output [7:0] y; output [2:0] z;\n"
+      " assign y[7:4] = { b, a[3], 2'b10 };\n assign { y[3:1], y[0] } = ~a;\n"
+      " assign z = 0;\nendmodule\n");
+  rith::Netlist n2 = nl;
+  auto val = [&](const char* name, std::vector<int> in) {
+    std::vector<rith::Word> pi;
+    for (int x : in) pi.push_back(x ? ~rith::Word{0} : 0);
+    const auto v = rith::simulate(n2, pi, {});
+    for (const auto& [o, d] : n2.outputs())
+      if (o == name) return static_cast<int>(v[d] & 1);
+    return -1;
+  };
+  // inputs in order a[3], a[2], a[1], a[0], b
+  CHECK(val("y[7]", {0, 0, 0, 0, 1}) == 1);
+  CHECK(val("y[6]", {1, 0, 0, 0, 0}) == 1);
+  CHECK(val("y[5]", {0, 0, 0, 0, 0}) == 1);
+  CHECK(val("y[4]", {1, 1, 1, 1, 1}) == 0);
+  CHECK(val("y[3]", {1, 0, 0, 0, 0}) == 0);
+  CHECK(val("y[0]", {0, 0, 0, 0, 0}) == 1);
+  CHECK(val("z[2]", {1, 1, 1, 1, 1}) == 0);
+  CHECK_THROWS(verilog_str("module m(a, y); input [1:0] a; output [2:0] y; assign y = a; endmodule"),
+               "assign of 2 bits to 3 bits");
+}
+
+TEST(yosys_async_flops_round_trip) {
+  // $_DFF_PN0_ (active-low clear) and $_DFF_PN1_ (active-low preset) are read
+  // as flops with asynchronous controls, written as rith_dffrs, and read back.
+  const auto nl = verilog_str(
+      "module m(clk, rn, d, q0, q1);\n input clk, rn, d; output q0, q1;\n"
+      " \\$_DFF_PN0_ f0 (.C(clk), .R(rn), .D(d), .Q(q0));\n"
+      " \\$_DFF_PN1_ f1 (.C(clk), .R(rn), .D(d), .Q(q1));\nendmodule\n");
+  CHECK(nl.flops().size() == 2);
+  for (auto f : nl.flops()) {
+    const bool clear = nl.gate(f).name == "q0";
+    CHECK((nl.gate(f).async_clear != rith::kNoGate) == clear);
+    CHECK((nl.gate(f).async_preset != rith::kNoGate) == !clear);
+  }
+  CHECK(rith::async_inputs(nl).count("rn") == 1);
+  const auto text = to_verilog(nl);
+  CHECK(text.find("rith_dffrs") != std::string::npos);
+  CHECK(text.find("module rith_dffrs") != std::string::npos);
+  const auto back = verilog_str(text);
+  CHECK(rith::async_inputs(back).count("rn") == 1);
+  CHECK(rith::compare_by_simulation(nl, back).equivalent);
+  const auto twice = verilog_str(to_verilog(back));  // fresh names on each pass
+  CHECK(rith::compare_by_simulation(nl, twice).equivalent);
+}
+
 TEST(yosys_generic_cells) {
   const auto nl = load("yosys_small.v");
   CHECK(nl.name == "small");
@@ -213,7 +286,7 @@ TEST(errors_are_reported) {
   CHECK_THROWS(verilog_str("module m(input a, output y); always @(a) y = a; endmodule"), "behavioural");
   CHECK_THROWS(verilog_str("module m(input a, output y); AND2_X1 u1 (.A1(a), .A2(a), .ZN(y)); endmodule"),
                "unknown cell 'AND2_X1'");
-  CHECK_THROWS(verilog_str("module m(input [1:0] a, output y); buf (y, a); endmodule"), "whole-bus");
+  CHECK_THROWS(verilog_str("module m(input [1:0] a, output y); buf (y, a); endmodule"), "2-bit connection");
   CHECK_THROWS(verilog_str("module a(); endmodule module b(); endmodule"), "more than one module");
 }
 

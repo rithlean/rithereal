@@ -185,6 +185,15 @@ int cmd_stats(Session& s, const Args& a) {
 
 // ---- convert ----
 int cmd_convert(Session& s, const Args& a) {
+  if (a.has("--cells")) {  // Verilog -> Verilog through the structural Design, as scan writes it back
+    if (!is_verilog(a.pos[0]) || !is_verilog(a.pos[1])) throw UsageError("convert --cells reads and writes Verilog: rith convert in.v out.v --cells");
+    const auto d = read_verilog_design_file(a.pos[0]);
+    write_verilog_design_file(a.pos[1], d);
+    s.print("wrote %s (%zu instances, %zu assigns)\n", a.pos[1].c_str(), d.instances.size(), d.assigns.size());
+    s.result()["instances"] = d.instances.size();
+    s.result()["output"] = a.pos[1];
+    return 0;
+  }
   const auto nl = load_netlist(s, a.pos[0]);
   write_netlist_file(a.pos[1], nl);
   s.print("wrote %s (%zu gates)\n", a.pos[1].c_str(), nl.size());
@@ -941,8 +950,10 @@ void add_builtin_commands() {
   register_command({"stats", "<netlist>", "print size, depth and gate mix", "", "inspect", 1, 1, {},
                     {"rith stats circuits/iscas85/c17.bench", "rith stats design.v --lib cells.lib"}, cmd_stats});
   register_command({"convert", "<in> <out>", "convert between .bench and .v",
-                    "Converting a library netlist to .bench flattens every cell into basic gates.", "inspect", 2, 2,
-                    {}, {"rith convert c17.bench c17.v"}, cmd_convert});
+                    "Converting a library netlist to .bench, or to .v without --cells, flattens every cell into basic gates.",
+                    "inspect", 2, 2,
+                    {{"--cells", "", "Verilog to Verilog keeping the library cells, ports and buses (as scan insertion writes a netlist back)", "", false, {}}},
+                    {"rith convert c17.bench c17.v", "rith convert dc_netlist.v clean.v --cells"}, cmd_convert});
   register_command(
       {"equiv", "<a> <b>", "random-simulation equivalence check (full-scan view)",
        "Simulates both netlists on random inputs, with flops as inputs and outputs, matched by name. "

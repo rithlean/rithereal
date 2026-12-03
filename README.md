@@ -56,7 +56,8 @@ one folder. Scripts support `set`, `$vars`, `foreach`, `source` and every rith c
 see [the command page](docs/modules/cli.md).
 
 `equiv` is a random-simulation check in the full-scan view (flops cut, matched by
-name). It finds most real differences fast but is not a formal proof. To compare mission
+name). It finds most real differences fast but is not a formal proof (for one, see
+`tests/equiv/yosys_roundtrip.sh`, which uses Yosys). To compare mission
 mode of two scanned netlists, or a scanned and an unscanned one, hold the scan enables off
 and leave out the scan ports:
 
@@ -241,8 +242,9 @@ The "+ SOCRATES" column is what reached SAT, i.e. aborted by PODEM and not detec
 | Area | Supported | Not yet |
 | --- | --- | --- |
 | BENCH | ISCAS'85/'89 style, plus `MUX`, `CONST0`, `CONST1` | |
-| Verilog in | One flat module; gate primitives; Yosys generic cells (`$_AND_`, `$_MUX_`, `$_DFF_P_`, ...); Liberty-mapped cells from DC, Genus or a PDK (`--lib`), including scan flops, multi-output cells and either clock edge; `assign` of net, `~net` or constant; bus bits; escaped names; ANSI and non-ANSI headers; Yosys attributes skipped | Hierarchy, concatenations, functional latches (Liberty latches are modelled as transparent, as for lockup latches, with a warning), integrated clock gates; Yosys cells with async set/reset (`$_DFF_PN0_`, ...) |
-| Verilog out | Flat structural Verilog with the original library cells, ports, buses and `assign`s (`rith scan`, `Design`); or generic primitives with `rith_dff` and `rith_mux2` (`convert`) | Hierarchy |
+| Verilog in | One flat module; gate primitives; Yosys generic cells (`$_AND_`, `$_MUX_`, `$_DFF_P_`, and async set/reset flops `$_DFF_PN0_`, `$_DFFSR_PNN_`, ...); Liberty-mapped cells from DC, Genus or a PDK (`--lib`), including scan flops, multi-output cells and either clock edge; `assign` of nets, buses, part-selects, `{concatenations}`, `~` and multi-bit constants; escaped names; ANSI and non-ANSI headers; Yosys attributes skipped | Hierarchy, expressions in `assign` (`a & b`), functional latches (Liberty latches are modelled as transparent, as for lockup latches, with a warning), integrated clock gates; Yosys enable and sync-reset flops (`$_DFFE_*`, `$_SDFF_*`) |
+| Round trip | Proven with a Yosys formal equivalence check on every pull request: ISCAS'85/'89 `.bench` to Verilog and back, and OpenCores designs synthesized by Yosys, both as generic cells and as library cells (`tests/equiv/`, CI job `yosys-roundtrip`) | |
+| Verilog out | Flat structural Verilog with the original library cells, ports, buses and `assign`s (`rith scan`, `rith convert --cells`, `Design`); or generic primitives with `rith_dff`, `rith_dffrs` (async clear/preset) and `rith_mux2` (`convert`) | Hierarchy |
 | Core | Flat gate graph, CSR fanin/fanout, levelization, loop and driver checks | |
 | Simulation | 64-pattern bit-parallel, full-scan view | |
 | Faults | Single stuck-at on stems and fanout branches; equivalence collapsing; faults in unobservable logic counted separately | Transition faults, dominance collapsing |

@@ -38,6 +38,17 @@ void write_verilog(std::ostream& out, const Netlist& nl);
 Netlist read_netlist_file(const std::string& path, const Library* lib = nullptr);
 void write_netlist_file(const std::string& path, const Netlist& nl);
 
+// Models of rith's flops with asynchronous clear R and preset S (active high,
+// clear wins), which the Verilog writers use for flops that have them.
+inline constexpr const char* kRithDffrs =
+    "module rith_dffrs (input C, input D, input R, input S, output reg Q);\n"
+    "  always @(posedge C or posedge R or posedge S)\n"
+    "    if (R) Q <= 1'b0; else if (S) Q <= 1'b1; else Q <= D;\nendmodule\n";
+inline constexpr const char* kRithDffnrs =
+    "module rith_dffnrs (input C, input D, input R, input S, output reg Q);\n"
+    "  always @(negedge C or posedge R or posedge S)\n"
+    "    if (R) Q <= 1'b0; else if (S) Q <= 1'b1; else Q <= D;\nendmodule\n";
+
 // Verilog identifier, escaped (\name followed by a space) when needed.
 std::string verilog_identifier(std::string_view name);
 

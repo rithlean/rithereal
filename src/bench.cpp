@@ -89,11 +89,28 @@ void write_bench(std::ostream& out, const Netlist& nl) {
   out << "# " << nl.name << "\n# written by rithereal\n";
   out << "# " << nl.inputs().size() << " inputs, " << nl.outputs().size() << " outputs, "
       << nl.flops().size() << " flops, " << nl.size() << " gates\n\n";
-  for (GateId g : nl.inputs()) out << "INPUT(" << nl.gate(g).name << ")\n";
+  // BENCH clocks every DFF implicitly, so an input that only clocks flops (the
+  // rith_clk of a converted .bench, a netlist's clk) is left out. Otherwise it
+  // would come back as an unused data input, and a second clock port next to
+  // rith_clk when the file is written as Verilog again.
+  std::vector<char> clock_only(nl.size(), 0);
+  for (GateId f : nl.flops())
+    if (nl.gate(f).clock != kNoGate && nl.gate(nl.gate(f).clock).type == GateType::Input) clock_only[nl.gate(f).clock] = 1;
+  for (GateId g = 0; g < nl.size(); ++g)
+    for (GateId f : nl.fanins(g)) clock_only[f] = 0;
+  for (const auto& [name, d] : nl.outputs()) clock_only[d] = 0;
+  for (GateId g : nl.inputs())
+    if (!clock_only[g]) out << "INPUT(" << nl.gate(g).name << ")\n";
   out << "\n";
+  // An output whose name is not its driver's (a Verilog "assign y = n5")
+  // gets a BUFF named after the output, unless a net already has that name.
+  std::vector<std::pair<std::string, GateId>> buffered;
   for (const auto& [name, d] : nl.outputs()) {
-    if (name != nl.gate(d).name)
-      throw NetlistError("BENCH cannot rename output '" + nl.gate(d).name + "' to '" + name + "'");
+    if (name != nl.gate(d).name) {
+      if (nl.find(name) != kNoGate)
+        throw NetlistError("BENCH cannot rename output '" + nl.gate(d).name + "' to '" + name + "'");
+      buffered.emplace_back(name, d);
+    }
     out << "OUTPUT(" << name << ")\n";
   }
   out << "\n";
@@ -108,6 +125,7 @@ void write_bench(std::ostream& out, const Netlist& nl) {
     }
     out << ")\n";
   }
+  for (const auto& [name, d] : buffered) out << name << " = BUFF(" << nl.gate(d).name << ")\n";
 }
 
 }  // namespace rith

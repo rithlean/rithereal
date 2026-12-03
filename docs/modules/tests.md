@@ -7,6 +7,10 @@ ISCAS'89 circuits and runs `tests/sim/check_testbench.sh`, which simulates
 `rith atpg --testbench` output on scan netlists and checks it passes on good
 netlists and fails on broken ones (see [stil.md](stil.md)).
 
+CI also has a `yosys-roundtrip` job: it installs Yosys and runs
+`tests/equiv/ci.sh`, which proves with a formal equivalence check that rith's
+netlist readers and writers keep the logic (see below).
+
 [Back to the index](../README.md) · [Architecture](../architecture.md)
 
 ## Build targets (`CMakeLists.txt`)
@@ -55,7 +59,7 @@ flowchart TD
 | Area | Tests | Data |
 |---|---|---|
 | Netlist core and simulation | `c17_structure`, `c17_exhaustive_simulation`, `s27_flops_are_cut` | `c17.bench`, `s27.bench` |
-| Readers and writers | `bench_verilog_roundtrip_is_equivalent`, `verilog_writer_is_idempotent`, `yosys_generic_cells`, `verilog_primitives_and_constants`, `verilog_to_bench_roundtrip`, `escaped_identifiers`, `errors_are_reported`, `bench_repeated_output_is_ignored` | `yosys_small.v`, `small_ref.bench`, `primitives.v` |
+| Readers and writers | `bench_verilog_roundtrip_is_equivalent`, `verilog_writer_is_idempotent`, `yosys_generic_cells`, `verilog_primitives_and_constants`, `verilog_to_bench_roundtrip`, `escaped_identifiers`, `errors_are_reported`, `bench_repeated_output_is_ignored`, `verilog_bench_verilog_keeps_one_clock`, `output_that_is_also_an_input`, `verilog_bus_assigns`, `yosys_async_flops_round_trip` | `yosys_small.v`, `small_ref.bench`, `primitives.v` |
 | Equivalence check | `equivalence_finds_a_bug` | |
 | Liberty and mapped netlists | `liberty_cells`, `liberty_function_precedence`, `design_compiler_style_netlist`, `liberty_errors` | `tiny.lib`, `dc_style.v`, `dc_style_ref.bench` |
 | Fault list and fault simulation | `c17_fault_list`, `fault_simulator_matches_brute_force`, `collapsed_faults_are_really_equivalent`, `c17_reaches_full_coverage`, `random_patterns_and_redundant_fault`, `unobservable_logic_is_left_out`, `multithreaded_fault_simulation_is_deterministic` | |
@@ -86,3 +90,23 @@ flowchart LR
   P --> M2["macOS, sanitizers on"]
   U1 & U2 & M1 & M2 --> S["configure (Debug, warnings as errors),<br/>build, ctest"]
 ```
+
+## Round trip proven with Yosys (`tests/equiv/`)
+
+`yosys_roundtrip.sh RITH [--lib LIB] FILE...` checks each file with Yosys
+(`equiv_make`, `equiv_simple`, `equiv_induct`, `equiv_status -assert`). Flops are
+matched by name, so the proof is in the full-scan view: the logic between ports
+and flops must be the same. Every cell gets a model (`+/simcells.v` for Yosys
+generic cells, `read_liberty` for library cells; `hierarchy -check` fails on a
+black box), and `async2sync` makes a flop that lost or gained an asynchronous
+reset differ.
+
+| Input | Steps checked |
+|---|---|
+| `.bench` | `bench2v.py` (an independent translator) vs `rith convert x.bench a.v`; `a.v` vs `rith convert a.v b.v`; `bench2v.py` vs `rith convert a.v c.bench` |
+| structural `.v` | the file vs `rith convert x.v k.v --cells` (the `Design` path scan insertion uses); the file vs `rith convert x.v p.v` (elaborated primitives) |
+
+`synth_tiny.sh` makes the Verilog inputs from RTL: Yosys generic cells, and cells
+of `tests/data/tiny.lib` (through `tiny_map.v`, because `tiny.lib` has no timing
+for ABC). `ci.sh` downloads ISCAS'85/'89 and six OpenCores designs
+(ispras/hdl-benchmarks), synthesizes the designs and runs both checks.

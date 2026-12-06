@@ -57,6 +57,13 @@ struct ChainSearch {
 };
 TraceResult find_chains(const Netlist& nl, const ChainSearch& cs, TraceConfig& cfg);
 
+// ---- SDC (--sdc, read_sdc) ----
+// Inputs held at a value: the SDC's set_case_analysis, then --tie on top (a
+// --tie wins). Prints a one-line SDC summary and its warnings once per command.
+std::map<std::string, bool> held_inputs(Session& s, const Args& a, const Netlist& nl);
+// Warns (once per command) where the SDC clocks and the flops' clocks differ.
+void check_clocks(Session& s, const Netlist& nl);
+
 // ---- plugins (plugin.cpp) ----
 // -param NAME=VALUE options.
 plugin::Params plugin_params(const Args& a);
@@ -90,7 +97,10 @@ ScanRun scan_design(Session& s, Design& d, const ScanConfig& cfg, bool verify, c
                     const std::string& out_name, Json& out);
 struct ScanFiles {
   std::string def, stil, tessent, report;
+  DefOrder def_order = DefOrder::Floating;
 };
+// --def-order floating|ordered
+DefOrder def_order_option(const Args& a);
 void write_scan_files(Session& s, const Design& d, const ScanResult& r, const ScanFiles& f, Json& out);
 
 // atpg: runs ATPG, prints the summary, writes the pattern files.

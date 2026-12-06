@@ -47,3 +47,31 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel
       - name: Prove the round trips
         run: tests/equiv/ci.sh build/rith equiv-work
+
+  sky130-openroad:
+    # Yosys -> rith scan -> OpenROAD place, scan_opt, CTS and route on Sky130 HD,
+    # then rith checks the routed netlist (flows/sky130/run.sh). Tools run in the
+    # pinned OpenROAD-flow-scripts Docker image.
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space for the image
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Build
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel
+      - name: Run the Sky130 flow
+        run: OUT_DIR=sky130_out flows/sky130/run.sh
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sky130-gcd
+          path: |
+            sky130_out/summary.txt
+            sky130_out/*.log
+            sky130_out/*_scan.*
+            sky130_out/*_final.def
+            sky130_out/*_final.v
+            sky130_out/*_final.stil
+          if-no-files-found: ignore

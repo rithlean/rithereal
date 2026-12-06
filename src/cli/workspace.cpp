@@ -37,6 +37,7 @@ std::string state_line(const FlowState& st) {
 int cmd_load(Session& s, const Args& a) {
   // Libraries given here stay for the rest of the session.
   for (const auto& p : a.all("--lib")) s.add_session_library(p);
+  for (const auto& p : a.all("--sdc")) s.add_session_sdc(p);
   auto st = std::make_unique<FlowState>();
   st->input = a.pos[0];
   st->base = std::filesystem::path(st->input).stem().string();
@@ -73,7 +74,7 @@ int cmd_load(Session& s, const Args& a) {
 int run_on_loaded(Session& s, const Args& a, const std::string& step) {
   if (!s.work)
     throw UsageError("'rith " + step + "' needs a netlist, or a design loaded with 'load' (in 'rith shell' or a script)");
-  for (const char* file_only : {"-o", "--def", "--stil", "--tessent", "--report"})
+  for (const char* file_only : {"-o", "--def", "--def-order", "--stil", "--tessent", "--report"})
     if (a.has(file_only))
       throw UsageError(std::string(file_only) + " is for '" + step + " <netlist>'; on the loaded design use 'save DIR'");
   FlowState& st = *s.work;

@@ -149,7 +149,9 @@ void step_scan(Session& s, FlowState& st) {
     s.wrote(out);
     j["netlist"] = out;
     write_scan_files(s, st.design, run.r,
-                     {st.path("_scan.def"), st.path("_scan.spf"), st.path("_tessent"), st.path("_scan.rpt")}, j);
+                     {st.path("_scan.def"), st.path("_scan.spf"), st.path("_tessent"), st.path("_scan.rpt"),
+                      def_order_option(a)},
+                     j);
   }
   st.history.push_back("scan " + std::to_string(run.r.chains.size()) + " chains");
   st.atpg.reset();
@@ -176,7 +178,7 @@ void step_atpg(Session& s, FlowState& st) {
   cfg.learning = !a.has("--plain");
   cfg.sat_conflicts = a.count("--sat-conflicts", cfg.sat_conflicts);
   if (a.has("--no-sat")) cfg.sat_conflicts = 0;
-  cfg.hold = a.ties();
+  cfg.hold = held_inputs(s, a, l.nl);
   req.show_aborted = a.count("--show-aborted", 0);
   req.show_chain_left = a.has("--show-chain-left");
   req.pin_faults = pin_faults_option(a);
@@ -393,7 +395,10 @@ void add_flow_command() {
                        {"--se", "PORT", "scan enable port", "test_se", false, {}},
                        {"--si-prefix", "NAME", "scan-in port prefix", "test_si", false, {}},
                        {"--so-prefix", "NAME", "scan-out port prefix", "test_so", false, {}},
-                       {"--no-verify", "", "skip the scan checks (not recommended)", "", false, {}}},
+                       {"--no-verify", "", "skip the scan checks (not recommended)", "", false, {}},
+                       {"--def-order", "floating|ordered",
+                        "DEF chain lists: floating (Innovus, ICC2) or one ordered list (OpenROAD scan_opt)", "floating",
+                        false, {}}},
                       step_scan});
   register_flow_step({"atpg", "stuck-at ATPG, STIL patterns through the chains",
                       [] {

@@ -79,6 +79,17 @@ void Session::add_session_library(const std::string& path) {
   session_libs_.push_back(path);
 }
 
+const Sdc& Session::load_sdc(const std::string& path) {
+  auto it = sdc_cache_.find(path);
+  if (it == sdc_cache_.end()) it = sdc_cache_.emplace(path, read_sdc_file(path)).first;
+  return it->second;
+}
+
+void Session::add_session_sdc(const std::string& path) {
+  merge_into(sdc_, load_sdc(path));  // read it now, so a bad file fails here
+  session_sdcs_.push_back(path);
+}
+
 int Session::run_command(const std::vector<std::string>& tokens) {
   if (tokens.empty()) return 0;
   const std::string& name = tokens[0];
@@ -136,6 +147,10 @@ int Session::run_command(const std::vector<std::string>& tokens) {
     for (const auto& p : a.all("--lib")) merge_into(lib_, Library(load_library(p)));
     for (const auto& p : session_libs_) report_["libraries"].push_back(p);
     for (const auto& p : a.all("--lib")) report_["libraries"].push_back(p);
+    once_.clear();
+    sdc_ = Sdc();
+    for (const auto& p : session_sdcs_) merge_into(sdc_, load_sdc(p));
+    for (const auto& p : a.all("--sdc")) merge_into(sdc_, load_sdc(p));
     code = cmd->run(*this, a);
   } catch (const UsageError& e) {
     err_ << "error: " << e.what() << "\n";
@@ -233,7 +248,7 @@ int main(const std::vector<std::string>& args, std::ostream& out, std::ostream& 
         }
       } else if (t == "--keep-going") {
         s.keep_going = true;
-      } else if (t == "--lib") {
+      } else if (t == "--lib" || t == "--sdc") {
         pre.push_back(t);
         pre.push_back(value());
       } else if (t == "--json") {
@@ -267,7 +282,8 @@ int main(const std::vector<std::string>& args, std::ostream& out, std::ostream& 
       return 2;
     }
     try {
-      for (std::size_t k = 0; k + 1 < pre.size(); k += 2) s.add_session_library(pre[k + 1]);
+      for (std::size_t k = 0; k + 1 < pre.size(); k += 2)
+        pre[k] == "--lib" ? s.add_session_library(pre[k + 1]) : s.add_session_sdc(pre[k + 1]);
     } catch (const std::exception& e) {
       err << "error: " << e.what() << "\n";
       return 1;
@@ -284,7 +300,8 @@ int main(const std::vector<std::string>& args, std::ostream& out, std::ostream& 
   }
 
   try {
-    for (std::size_t k = 0; k + 1 < pre.size(); k += 2) s.add_session_library(pre[k + 1]);
+    for (std::size_t k = 0; k + 1 < pre.size(); k += 2)
+        pre[k] == "--lib" ? s.add_session_library(pre[k + 1]) : s.add_session_sdc(pre[k + 1]);
   } catch (const std::exception& e) {
     err << "error: " << e.what() << "\n";
     return 1;

@@ -166,7 +166,16 @@ build/rith atpg design.bench --no-sat                 # no SAT stage (--sat-conf
 build/rith atpg design.v --lib cells.lib --faults pins   # faults on cell pins, TetraMAX classes and test coverage
 build/rith --lib cells.lib atpg scanned.v --tie rst_n=1 --stil patterns.stil   # tester patterns
 build/rith --lib cells.lib atpg scanned.v --stil p.stil --testbench p_tb.v      # + Verilog testbench
+build/rith --lib cells.lib atpg scanned.v --sdc design.sdc --stil p.stil        # clocks and held inputs from SDC
 ```
+
+`--sdc FILE` (any command; `read_sdc` in scripts, `load --sdc` for the session) reads the
+constraints a synthesis flow already has, such as Design Compiler's `write_sdc` output:
+`create_clock` names the clock ports, and `set_case_analysis` (or `set_logic_zero/one`) holds
+inputs like `--tie`, with `--tie` winning where both are given. Scan insertion and ATPG warn
+where the SDC clocks and the flops' clocks differ. Timing-only commands (delays, loads,
+exceptions) are skipped; any other command is skipped with a warning. See
+[docs/modules/sdc.md](docs/modules/sdc.md).
 
 With `--stil`, the scan chains are traced from the netlist (any tool's scan insertion),
 ATPG holds scan enable off and every `--tie` input at its value, and the patterns are

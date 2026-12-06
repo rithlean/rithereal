@@ -499,6 +499,9 @@ class Elaborator {
           nl_.add_output(b, g);
           pins_.push_back({b, g, Fault::kOutputPin, kNoGate});
         }
+    if (physical_)
+      nl_.warnings.push_back(std::to_string(physical_) +
+                             " instance(s) of cells with no connections and no Liberty model ignored (fill, tap)");
     if (latches_)
       nl_.warnings.push_back(std::to_string(latches_) +
                              " latch(es) modeled as transparent (output follows data_in), as for lockup latches");
@@ -632,6 +635,10 @@ class Elaborator {
       fail("Yosys cell '" + type + "' (negative edge, reset, enable or latch) is not supported yet");
     } else if (const LibCell* lc = lib_ ? lib_->find(type) : nullptr) {
       library_cell(*lc, inst, idx);
+    } else if (inst.conns.empty()) {
+      // Physical-only cell from place and route (filler, tap, decap): no
+      // signal pins, so no logic. Liberty files often leave these out.
+      ++physical_;
     } else {
       fail("unknown cell '" + type + "' (instance '" + inst.name + "')" +
            (lib_ ? std::string(" is not in the Liberty library") : std::string("; pass its Liberty library")));
@@ -848,6 +855,7 @@ class Elaborator {
   std::vector<GateId> created_;  // gates the current instance made
   std::set<GateId> unmodeled_nets_;
   std::size_t latches_ = 0;
+  std::size_t physical_ = 0;  // unconnected cells not in the library (fill, tap)
 };
 
 }  // namespace

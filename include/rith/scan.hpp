@@ -108,8 +108,15 @@ ScanCheck verify_shift(const Elaboration& after, const ScanResult& r, std::uint6
 
 // ---- outputs ----
 void write_scan_report(std::ostream& out, const Design& d, const ScanResult& r);
+// How the cells of each chain are listed in DEF SCANCHAINS.
+//   Floating: one FLOATING section, any order allowed (the usual hand-off to
+//             Innovus or ICC2; OpenROAD reads it as one list per cell).
+//   Ordered:  one ORDERED list per chain. OpenROAD's scan_opt only reorders a
+//             chain held as a single list, so this is the form it needs.
+enum class DefOrder { Floating, Ordered };
 // DEF SCANCHAINS section for placement-aware reordering (OpenROAD, Innovus).
-void write_def_scanchains(std::ostream& out, const Design& d, const ScanResult& r);
+void write_def_scanchains(std::ostream& out, const Design& d, const ScanResult& r,
+                          DefOrder order = DefOrder::Floating);
 // STIL 1.0 test protocol (ports, scan chains, shift and capture procedures).
 void write_stil_protocol(std::ostream& out, const Design& d, const ScanResult& r);
 // Tessent: a dofile that declares clocks and chains, and its test procedure file.

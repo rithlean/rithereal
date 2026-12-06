@@ -701,6 +701,29 @@ TEST(scan_checks_catch_a_broken_chain) {
   CHECK(!m.ok && m.message.find("next state of flop") != std::string::npos);
 }
 
+TEST(physical_only_cells_are_ignored) {
+  // A routed netlist from OpenROAD lists fill and tap cells with no pins;
+  // they are rarely in the Liberty file and carry no logic.
+  const auto lib = tiny_lib();
+  auto d = design_file("dc_style.v");
+  const auto plain = rith::elaborate(d, &lib);
+  std::string text = design_text(d);
+  const auto end = text.rfind("endmodule");
+  text.insert(end, "  FILL_X8 FILLER_0_0 ();\n  TAPCELL_X1 TAP_1 ();\n");
+  const auto e = rith::elaborate(design_str(text), &lib);
+  CHECK(e.netlist.size() == plain.netlist.size());
+  CHECK(!e.netlist.warnings.empty() && e.netlist.warnings.back().find("2 instance(s)") != std::string::npos);
+  // A connected cell that is missing from the library is still an error.
+  text.insert(text.rfind("endmodule"), "  MYSTERY_X1 m1 ( .A(clk) );\n");
+  bool threw = false;
+  try {
+    rith::elaborate(design_str(text), &lib);
+  } catch (const std::exception& ex) {
+    threw = std::string(ex.what()).find("MYSTERY_X1") != std::string::npos;
+  }
+  CHECK(threw);
+}
+
 TEST(scan_outputs) {
   const auto lib = tiny_lib();
   auto d = design_file("dc_style.v");
@@ -714,6 +737,12 @@ TEST(scan_outputs) {
   CHECK(def.str().find("SCANCHAINS 1 ;") != std::string::npos);
   CHECK(def.str().find("cnt_reg\\[0\\] ( IN SI ) ( OUT Q )") != std::string::npos);
   CHECK(def.str().find("+ START PIN test_si1") != std::string::npos);
+  CHECK(def.str().find("+ FLOATING") != std::string::npos);
+  // OpenROAD's scan_opt needs each chain as one ORDERED list.
+  std::ostringstream def_ordered;
+  rith::write_def_scanchains(def_ordered, d, r, rith::DefOrder::Ordered);
+  CHECK(def_ordered.str().find("+ ORDERED") != std::string::npos);
+  CHECK(def_ordered.str().find("FLOATING") == std::string::npos);
   CHECK(stil.str().find("ScanLength 3;") != std::string::npos);
   CHECK(stil.str().find("\"test_si1\" In { ScanIn; }") != std::string::npos);
   CHECK(dofile.str().find("add_scan_chains chain1 grp1 test_si1 test_so1") != std::string::npos);

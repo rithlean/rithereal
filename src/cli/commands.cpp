@@ -491,9 +491,16 @@ ScanRun scan_design(Session& s, Design& d, const ScanConfig& cfg, bool verify, c
   return run;
 }
 
+DefOrder def_order_option(const Args& a) {
+  const std::string v = a.text("--def-order", "floating");
+  if (v == "floating") return DefOrder::Floating;
+  if (v == "ordered") return DefOrder::Ordered;
+  throw UsageError("--def-order expects floating or ordered, got '" + v + "'");
+}
+
 void write_scan_files(Session& s, const Design& d, const ScanResult& r, const ScanFiles& f, Json& j) {
   if (!f.def.empty()) {
-    write_text_file(s, f.def, [&](std::ostream& o) { write_def_scanchains(o, d, r); });
+    write_text_file(s, f.def, [&](std::ostream& o) { write_def_scanchains(o, d, r, f.def_order); });
     j["def"] = f.def;
   }
   if (!f.stil.empty()) {
@@ -550,7 +557,8 @@ int cmd_scan(Session& s, const Args& a) {
   write_verilog_design_file(out, d);
   s.wrote(out);
   j["netlist"] = out;
-  write_scan_files(s, d, run.r, {a.text("--def"), a.text("--stil"), a.text("--tessent"), a.text("--report")}, j);
+  write_scan_files(s, d, run.r,
+                   {a.text("--def"), a.text("--stil"), a.text("--tessent"), a.text("--report"), def_order_option(a)}, j);
   return run.ok ? 0 : 1;
 }
 
@@ -1071,6 +1079,9 @@ void add_builtin_commands() {
                     concat({{"-o", "FILE", "the scan-inserted netlist (required with a file)", "", false, {"--output"}}},
                            concat(scan_insert_options(),
                                   {{"--def", "FILE", "DEF SCANCHAINS for place and route", "", false, {}},
+                                   {"--def-order", "floating|ordered",
+                                    "DEF chain lists: floating (Innovus, ICC2) or one ordered list (OpenROAD scan_opt)",
+                                    "floating", false, {}},
                                    {"--stil", "FILE", "STIL protocol file (TestMAX / TetraMAX)", "", false, {}},
                                    {"--tessent", "PREFIX", "PREFIX.dofile and PREFIX.testproc for Tessent", "", false,
                                     {}},

@@ -74,7 +74,7 @@ int cmd_load(Session& s, const Args& a) {
 int run_on_loaded(Session& s, const Args& a, const std::string& step) {
   if (!s.work)
     throw UsageError("'rith " + step + "' needs a netlist, or a design loaded with 'load' (in 'rith shell' or a script)");
-  for (const char* file_only : {"-o", "--def", "--stil", "--tessent", "--report"})
+  for (const char* file_only : {"-o", "--def", "--def-order", "--stil", "--tessent", "--report"})
     if (a.has(file_only))
       throw UsageError(std::string(file_only) + " is for '" + step + " <netlist>'; on the loaded design use 'save DIR'");
   FlowState& st = *s.work;

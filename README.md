@@ -116,7 +116,8 @@ build/rith --lib tests/data/tiny.lib scan tests/data/scan_domains.v -o scanned.v
   old one on every output and flop next state) and **shift** (random data shifted in reaches
   every flop in order and comes out after exactly the chain length). Both are simulations,
   not formal proofs.
-- Outputs: DEF `SCANCHAINS` for placement-aware reordering (OpenROAD, Innovus), a STIL 1.0
+- Outputs: DEF `SCANCHAINS` for placement-aware reordering (OpenROAD, Innovus; a full
+  Sky130 run through OpenROAD is in [flows/sky130](flows/sky130/README.md)), a STIL 1.0
   protocol, a Tessent dofile and test procedure file, and a text report. The STIL and Tessent
   files are untested against the commercial tools so far.
 

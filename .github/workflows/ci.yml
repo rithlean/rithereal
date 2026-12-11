@@ -34,6 +34,20 @@ jobs:
           done
       - name: Simulate the testbenches
         run: tests/sim/check_testbench.sh build/rith iscas89
+  yosys-roundtrip:
+    # rith's netlist readers and writers proven with a Yosys formal equivalence
+    # check on ISCAS'85/'89 and on OpenCores designs synthesized by Yosys
+    # (see tests/equiv/ci.sh).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Yosys
+        run: sudo apt-get update && sudo apt-get install -y yosys
+      - name: Build
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel
+      - name: Prove the round trips
+        run: tests/equiv/ci.sh build/rith equiv-work
+
   sky130-openroad:
     # Yosys -> rith scan -> OpenROAD place, scan_opt, CTS and route on Sky130 HD,
     # then rith checks the routed netlist (flows/sky130/run.sh). Tools run in the

@@ -44,15 +44,30 @@ Netlist read_verilog(std::istream& in, const std::string& filename, const Librar
 void write_verilog(std::ostream& out, const Netlist& nl) {
   const auto id = [&](GateId g) { return verilog_identifier(nl.gate(g).name); };
 
+  // Output port names. A .bench output may also be an input (c2670 lists
+  // INPUT(143) and OUTPUT(143)); Verilog cannot have one port in both
+  // directions, so such an output becomes the port "<name>_out".
   std::set<std::string> output_names;
+  std::vector<std::string> out_port;
+  std::vector<std::string> renamed;
+  std::set<std::string> all_outputs;
+  for (const auto& o : nl.outputs()) all_outputs.insert(o.first);
   for (const auto& [name, d] : nl.outputs()) {
-    if (nl.find(name) != kNoGate && nl.gate(nl.find(name)).type == GateType::Input)
-      throw NetlistError("output '" + name + "' has the same name as an input");
-    output_names.insert(name);
+    std::string p = name;
+    if (nl.find(name) != kNoGate && nl.gate(nl.find(name)).type == GateType::Input) {
+      p = name + "_out";
+      while (nl.find(p) != kNoGate || output_names.count(p) || all_outputs.count(p)) p += "_";
+      renamed.push_back(name + " -> " + p);
+    }
+    output_names.insert(p);
+    out_port.push_back(p);
   }
   bool need_clk = false, uses_dff = false, uses_dffn = false, uses_mux = false;
+  bool uses_dffrs = false, uses_dffnrs = false;
+  auto is_async = [&](GateId f) { return nl.gate(f).async_clear != kNoGate || nl.gate(f).async_preset != kNoGate; };
   for (GateId f : nl.flops()) {
-    (nl.gate(f).falling_edge ? uses_dffn : uses_dff) = true;
+    if (is_async(f)) (nl.gate(f).falling_edge ? uses_dffnrs : uses_dffrs) = true;
+    else (nl.gate(f).falling_edge ? uses_dffn : uses_dff) = true;
     if (nl.gate(f).clock == kNoGate) need_clk = true;
   }
   uses_mux = nl.count(GateType::Mux2) > 0;
@@ -60,17 +75,18 @@ void write_verilog(std::ostream& out, const Netlist& nl) {
   if (need_clk && nl.find(clk) != kNoGate) throw NetlistError("net name 'rith_clk' is reserved");
 
   out << "// written by rithereal\n";
+  for (const auto& r : renamed) out << "// output that is also an input, renamed: " << r << "\n";
   out << "module " << verilog_identifier(nl.name) << " (";
   bool first = true;
   auto port = [&](const std::string& n) { out << (first ? "" : ",") << "\n    " << n; first = false; };
   if (need_clk) port(clk);
   for (GateId g : nl.inputs()) port(id(g));
-  for (const auto& [name, d] : nl.outputs()) port(verilog_identifier(name));
+  for (const auto& p : out_port) port(verilog_identifier(p));
   out << "\n);\n";
 
   if (need_clk) out << "  input " << clk << ";\n";
   for (GateId g : nl.inputs()) out << "  input " << id(g) << ";\n";
-  for (const auto& [name, d] : nl.outputs()) out << "  output " << verilog_identifier(name) << ";\n";
+  for (const auto& p : out_port) out << "  output " << verilog_identifier(p) << ";\n";
   for (GateId g : nl.definition_order())
     if (nl.gate(g).type != GateType::Input && !output_names.count(nl.gate(g).name))
       out << "  wire " << id(g) << ";\n";
@@ -91,6 +107,13 @@ void write_verilog(std::ostream& out, const Netlist& nl) {
             << id(fi[2]) << "), .Y(" << id(g) << "));\n";
         break;
       case GateType::Dff:
+        if (is_async(g)) {  // D already holds clear ? 0 : preset ? 1 : D, which the model agrees with
+          auto ctl = [&](GateId c) { return c == kNoGate ? std::string("1'b0") : id(c); };
+          out << (gate.falling_edge ? "  rith_dffnrs " : "  rith_dffrs ") << inst << " (.C("
+              << (gate.clock == kNoGate ? clk : id(gate.clock)) << "), .D(" << id(fi[0]) << "), .R("
+              << ctl(gate.async_clear) << "), .S(" << ctl(gate.async_preset) << "), .Q(" << id(g) << "));\n";
+          break;
+        }
         out << (gate.falling_edge ? "  rith_dffn " : "  rith_dff ") << inst << " (.C(" << (gate.clock == kNoGate ? clk : id(gate.clock))
             << "), .D(" << id(fi[0]) << "), .Q(" << id(g) << "));\n";
         break;
@@ -103,8 +126,11 @@ void write_verilog(std::ostream& out, const Netlist& nl) {
       }
     }
   }
-  for (const auto& [name, d] : nl.outputs())
-    if (name != nl.gate(d).name) out << "  assign " << verilog_identifier(name) << " = " << id(d) << ";\n";
+  std::size_t k = 0;
+  for (const auto& [name, d] : nl.outputs()) {
+    const std::string& p = out_port[k++];
+    if (p != nl.gate(d).name) out << "  assign " << verilog_identifier(p) << " = " << id(d) << ";\n";
+  }
   out << "endmodule\n";
 
   if (uses_dff)
@@ -113,6 +139,8 @@ void write_verilog(std::ostream& out, const Netlist& nl) {
   if (uses_dffn)
     out << "\nmodule rith_dffn (input C, input D, output reg Q);\n"
            "  always @(negedge C) Q <= D;\nendmodule\n";
+  if (uses_dffrs) out << "\n" << kRithDffrs;
+  if (uses_dffnrs) out << "\n" << kRithDffnrs;
   if (uses_mux)
     out << "\nmodule rith_mux2 (input S, input A, input B, output Y);\n"
            "  assign Y = S ? B : A;\nendmodule\n";
